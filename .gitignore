@@ -1,0 +1,10 @@
+/.venv/
+/.idea/
+__pycache__/
+*.py[cod]
+
+# Индивидуальный набор и локальные результаты
+/DS Bootcamp Classic ML + LLM 27w1/
+/outputs/
+/submission.csv
+/submission-top10.txt
