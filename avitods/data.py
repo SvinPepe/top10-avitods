@@ -1,4 +1,6 @@
 """Read only the time slices allowed by the current stage."""
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 
@@ -84,3 +86,32 @@ def make_split(frame, stage):
         raise ValueError("Invalid split")
     return (frame[frame.day.isin(train)].reset_index(drop=True),
             frame[frame.day.eq(val)].reset_index(drop=True))
+
+
+@dataclass
+class RankingDataset:
+    keys: pd.DataFrame
+    X: pd.DataFrame
+    y: np.ndarray | None
+    group_sizes: np.ndarray
+    feature_names: list[str]
+    categorical_features: list[str]
+
+
+def make_ranking_dataset(keys, X, y=None):
+    validate_keys(keys)
+    if not keys.index.equals(X.index) or not keys.index.is_unique:
+        raise ValueError("Misaligned features")
+    if y is not None and (len(y) != len(X) or
+                          isinstance(y, pd.Series) and not keys.index.equals(y.index)):
+        raise ValueError("Misaligned labels")
+    if not pd.MultiIndex.from_frame(keys[KEYS]).is_monotonic_increasing:
+        raise ValueError("Unsorted groups")
+    sizes = keys.groupby("search_id", sort=False).size().to_numpy(dtype=np.int32)
+    if sizes.sum() != len(X) or set(KEYS + ["target", "day"]) & set(X):
+        raise ValueError("Invalid ranking data")
+    labels = None if y is None else np.asarray(y, dtype=np.float32)
+    if labels is not None and not np.isin(labels, [0, 1, 3]).all():
+        raise ValueError("Invalid labels")
+    return RankingDataset(keys[KEYS], X, labels, sizes, list(X),
+                          list(X.select_dtypes("category")))
