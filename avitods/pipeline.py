@@ -29,3 +29,13 @@ def environment():
 
 def doctor():
     return environment()
+
+
+def baseline(paths=None):
+    from .config import KEYS, Paths
+    from .data import load_train
+    from .metrics import evaluate
+
+    frame = load_train("baseline", None, paths or Paths())
+    score, series = evaluate(frame[KEYS], frame.target, frame.pctr)
+    return {"E0": score, "searches": len(series)}
