@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from .config import KEYS
+from .config import KEYS, SEED
 from .data import validate_keys
 
 
@@ -33,3 +33,40 @@ def evaluate(keys, target, scores):
         raise ValueError("No searches with positive relevance")
     values = dcg(ranked(keys, scores)).loc[ideal.index] / ideal
     return float(values.mean()), values
+
+
+def slices(frame, searches):
+    groups = frame.groupby("search_id")
+    size = groups.size().loc[searches]
+    history = groups.user_history_present.first().loc[searches]
+    if groups.user_history_present.nunique(dropna=False).gt(1).any():
+        raise ValueError("Inconsistent history flag within a search")
+    return {"contact": groups.target.max().loc[searches].eq(3),
+            "1-10": size.le(10), "11-35": size.between(11, 35),
+            "36-50": size.between(36, 50), "51+": size.gt(50),
+            "history_0": history.eq(0), "history_1": history.eq(1),
+            "history_unknown": history.isna()}
+
+
+def breakdown(values, base, masks):
+    diff = values - base
+    return {name: {"n": int(mask.sum()),
+                   "ndcg": float(values[mask].mean()) if mask.any() else None,
+                   "delta": float(diff[mask].mean()) if mask.any() else None,
+                   "contribution": float(diff[mask].sum() / len(diff))}
+            for name, mask in masks.items()}
+
+
+def diagnostics(frame, scores, values, base, masks):
+    if not values.index.equals(base.index):
+        raise ValueError("Different evaluation cohorts")
+    diff = (values - base).to_numpy()
+    rng = np.random.default_rng(SEED)
+    means = np.concatenate([rng.choice(diff, (100, len(diff))).mean(axis=1) for _ in range(20)])
+    order = ranked(frame[KEYS], scores)
+    top = order.groupby("search_id").head(10)
+    contacts = frame.target.eq(3)
+    return {"ndcg": float(values.mean()), "E0": float(base.mean()), "searches": len(diff),
+            "delta": float(diff.mean()), "ci95": np.percentile(means, [2.5, 97.5]).tolist(),
+            "contact_recall": float(contacts.loc[top.index].sum() / contacts.sum())
+            if contacts.any() else None, "slices": breakdown(values, base, masks)}

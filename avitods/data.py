@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from .config import KEYS, Paths
+from .config import KEYS, Paths, digest, inputs, read_json
 
 SPLITS = {
     "baseline": ((), 2), "benchmark": ((0,), None),
@@ -32,6 +32,17 @@ def validate_keys(frame):
         raise ValueError("Duplicate candidate key")
 
 
+def _convert_chunk(frame, labelled):
+    for col in TEXT:
+        frame[col] = frame[col].replace("", pd.NA)
+    for col in ["day", *NUMBERS, *(["target"] if labelled else [])]:
+        raw = frame[col].replace("", pd.NA)
+        if col in ("user_known", "user_history_present"):
+            raw = raw.replace({"True": "1", "False": "0"})
+        frame[col] = pd.to_numeric(raw).to_numpy(dtype=np.float64, na_value=np.nan)
+    return frame
+
+
 def _read(path, days, labelled):
     cols = KEYS + ["day"] + TEXT + NUMBERS + (["target"] if labelled else [])
     parts = []
@@ -44,19 +55,12 @@ def _read(path, days, labelled):
             if not labelled and not mask.all():
                 raise ValueError("Unexpected test day")
             if mask.any():
-                parts.append(chunk.loc[mask].copy())
+                parts.append(_convert_chunk(chunk.loc[mask].copy(), labelled))
     if not parts:
         raise ValueError("Empty time slice")
     frame = pd.concat(parts, ignore_index=True)
     del parts
     validate_keys(frame)
-    for col in TEXT:
-        frame[col] = frame[col].replace("", pd.NA)
-    for col in ["day", *NUMBERS, *(["target"] if labelled else [])]:
-        raw = frame[col].replace("", pd.NA)
-        if col in ("user_known", "user_history_present"):
-            raw = raw.replace({"True": "1", "False": "0"})
-        frame[col] = pd.to_numeric(raw).to_numpy(dtype=np.float64, na_value=np.nan)
     if not np.isfinite(frame.pctr).all():
         raise ValueError("Invalid pctr")
     if labelled and not frame.target.isin([0, 1, 3]).all():
@@ -68,9 +72,66 @@ def _read(path, days, labelled):
     return frame.sort_values(KEYS, ignore_index=True)
 
 
+CHAIN = ("select", "confirm", "holdout", "reproduce", "train", "predict", "pack")
+
+
+def frozen(paths, run_id, *, inference=False):
+    record = read_json(paths.file("select", run_id))
+    spec = record["solution"]
+    if (record["run_id"] != run_id or record["stage"] != "select" or not record["passed"]
+            or digest(spec) != record["solution_id"]):
+        raise PermissionError("Changed solution or run")
+    for name, value in inputs(paths, include_train=not inference).items():
+        if spec["inputs"].get(name) != value:
+            raise PermissionError(f"Changed input: {name}")
+    return record
+
+
+def checked_report(paths, stage, solution):
+    record = read_json(paths.file(stage, solution["run_id"]))
+    if (record["solution_id"] != solution["solution_id"] or record["stage"] != stage
+            or record["run_id"] != solution["run_id"]):
+        raise PermissionError("Mismatched stage, solution or run")
+    return record
+
+
+def authorize(stage, run_id, paths):
+    if stage == "select":
+        bench = read_json(paths.file("benchmark"))
+        if bench["inputs"] != inputs(paths) or not bench["available"]:
+            raise PermissionError("Missing or obsolete resource checks")
+        if paths.file(stage, run_id).exists():
+            raise PermissionError("Run already frozen")
+        return bench
+    if stage not in CHAIN:
+        raise PermissionError("Unknown stage")
+    solution = frozen(paths, run_id, inference=stage in ("predict", "pack"))
+    for previous in CHAIN[1:CHAIN.index(stage)]:
+        if not checked_report(paths, previous, solution)["passed"]:
+            raise PermissionError(f"Failed prerequisite: {previous}")
+    return solution
+
+
+def reserve(path, identity):
+    # Exclusive creation precedes the first row read. Never recycle interrupted reservations.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.with_suffix(".reserved").open("x", encoding="ascii") as stream:
+            stream.write(identity)
+    except FileExistsError as error:
+        raise PermissionError(f"Reserved or interrupted stage, inspect {path}") from error
+
+
 def load_train(stage, run_id, paths=Paths()):
-    if stage not in ("baseline", "benchmark"):
-        raise PermissionError("Stage not authorized")
+    if stage not in SPLITS:
+        raise PermissionError("Unknown stage")
+    if stage not in ("benchmark", "baseline"):
+        record = authorize(stage, run_id, paths)
+        if stage in ("holdout", "reproduce", "confirm"):
+            path = paths.file(stage, run_id)
+            if path.exists():
+                raise PermissionError("Already evaluated")
+            reserve(path, record["solution_id"])
     train, val = SPLITS[stage]
     return _read(paths.data / "train.csv.gz", (*train, val) if val else train, True)
 

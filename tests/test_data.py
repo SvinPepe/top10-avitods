@@ -14,6 +14,14 @@ class TimeTest(TemporaryData):
         with self.assertRaises(PermissionError):
             load_train("holdout", "fake", self.paths)
 
+    def test_closed_labels_are_not_parsed(self):
+        frame = self.train.astype({"target": object, "price": object})
+        frame.loc[frame.day.eq(4), ["target", "price"]] = "invalid"
+        frame.to_csv(self.root / "train.csv.gz", index=False)
+        self.assertEqual(set(load_train("baseline", None, self.paths).day), {2})
+        with self.assertRaises(PermissionError):
+            load_train(4, None, self.paths)
+
     def test_invalid_group(self):
         frame = self.train[self.train.day.isin([0, 2])].copy()
         frame.loc[frame.day == 2, "search_id"] = frame.search_id.iloc[0]

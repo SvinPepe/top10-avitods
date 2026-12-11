@@ -72,7 +72,8 @@ def build_features(frame, schema):
                                         dropna=False).transform("size") / size,
     }
     if "B" in schema["blocks"]:
-        text = np.asarray([_text(q, t) for q, t in zip(frame["query"], frame.title)], dtype=np.float32)
+        text = np.fromiter((_text(q, t) for q, t in zip(frame["query"], frame.title)),
+                           dtype=(np.float32, len(B)), count=len(frame))
         numeric.update(zip(B, text.T))
     if "C" in schema["blocks"]:
         numeric.update({k: frame[k] for k in C})

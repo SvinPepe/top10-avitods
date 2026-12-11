@@ -26,6 +26,9 @@ def build_submission(template, predictions):
         raise ValueError("Invalid submission schema or size")
     result = template[KEYS].merge(predictions, how="left", on=KEYS, validate="one_to_one")
     result["score"] = pd.to_numeric(result.score, errors="raise")
+    if pd.api.types.is_float_dtype(result.score):
+        # XGBoost emits float32. Serialize the exact value that the packer reads as float64.
+        result["score"] = result.score.astype("float64")
     if not np.isfinite(result.score.to_numpy(dtype=float, na_value=np.nan)).all():
         raise ValueError("Unmatched pair or non-finite score")
     return result
@@ -36,10 +39,8 @@ def write_csv(path, predictions, paths=Paths()):
     result = build_submission(template, predictions)
     result.to_csv(path, index=False, mode="x")
     loaded = read_csv(path)
-    if not loaded.equals(result.astype({key: "string" for key in KEYS})):
-        # pandas can infer a different numeric dtype for a constant score column.
-        if not loaded[KEYS].equals(result[KEYS]) or not np.array_equal(loaded.score, result.score):
-            raise ValueError("CSV changed scores or keys")
+    if not loaded[KEYS].equals(template[KEYS]) or not np.array_equal(loaded.score, result.score):
+        raise ValueError("CSV changed scores or keys")
 
 
 def unpack(path):
