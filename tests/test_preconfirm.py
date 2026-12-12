@@ -9,7 +9,7 @@ from avitods.features import dataset, fit_feature_schema
 from avitods.models import catboost, configuration
 from avitods.data import load_train
 from avitods.pipeline import score_hash
-from avitods.metrics import evaluate
+from avitods.metrics import diagnostics, evaluate
 from experiments import preconfirm as study
 from tests.fixtures import TemporaryData, fixture
 
@@ -66,12 +66,12 @@ class HypothesisTests(unittest.TestCase):
         self.assertEqual(study.recommend(rows, scores), "E11")
 
 
-class ProtocolTest(TemporaryData):
-    def test_study(self):
+class SyntheticStudy(TemporaryData):
+    def setUp(self):
+        super().setUp()
         # Only the synthetic control fixture and benchmark are injected.
         from avitods.config import digest, inputs
         from avitods.pipeline import environment
-        run = "preconfirm-synthetic"
         save_json(self.paths.file("benchmark"), dict(inputs=inputs(self.paths), available=["cat_cpu"]))
         config = dict(configuration("cat_cpu", trees=200), id="E11")
         train = load_train("benchmark", None, self.paths)
@@ -80,13 +80,21 @@ class ProtocolTest(TemporaryData):
         a, b = dataset(train, schema, training=True), dataset(val, schema)
         model = catboost.train_model(a, dict(config, trees=300))
         scores = catboost.predict(model, b, 200)
+        base = evaluate(b.keys, val.target, val.pctr)[1]
+        values = evaluate(b.keys, val.target, scores)[1]
+        official = diagnostics(val, scores, values, base, {})
         original = self.paths.file("select", study.PARENT)
         solution = dict(components=[config], inputs=inputs(self.paths))
         save_json(original, dict(stage="select", run_id=study.PARENT, passed=True,
                                  solution=solution, solution_id=digest(solution),
                                  environment=environment(), schemas={"ABC": schema},
-                                 official=dict(prediction_sha256=score_hash(scores),
-                                               ndcg=evaluate(b.keys, val.target, scores)[0])))
+                                 official=dict(official, prediction_sha256=score_hash(scores))))
+
+
+class ProtocolTest(SyntheticStudy):
+    def test_study(self):
+        run = "preconfirm-synthetic"
+        original = self.paths.file("select", study.PARENT)
         before = sha(original)
         with patch.object(study, "load_train", wraps=load_train) as loader:
             study.run(run, self.paths)

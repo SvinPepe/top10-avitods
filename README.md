@@ -2,6 +2,24 @@
 
 [Стратегия проверки и передача проекта](VALIDATION.md)
 
+## Исследовательский цикл
+
+[Инструкции для Lead и ML Researcher](experiments/RESEARCH.md) описывают роли, регистрацию гипотез, запуск и журнал SQLite. Если локально сохранены `m53-001` и `preconfirm-001`, после установки окружения можно восстановить дерево и прочитать выводы без обучения.
+
+```powershell
+uv run --locked python -m experiments bootstrap
+uv run --locked python -m experiments tree
+uv run --locked python -m experiments brief
+```
+
+Для [автоматического цикла](experiments/RESEARCH.md#автоматический-цикл) нужен Codex CLI. Предварительная проверка покажет пределы бюджета без вызовов агентов и обучения.
+
+```powershell
+uv run --locked python -m experiments cycle --id round01 --focus "Проверить вклад цены в H4" --budget 2 --dry-run
+```
+
+[Поиск публикаций](experiments/RESEARCH.md#поиск-публикаций) выполняется отдельным агентом по общей теме. По умолчанию используется индекс Codex. Для поиска в интернете укажите `--web live`, для отключения обзора — `--web disabled`.
+
 ## Окружение
 
 Из корня проекта с установленным `uv` выполните команды ниже. Версия Python закреплена в `.python-version`, версии NumPy, pandas и их зависимостей — в `uv.lock`.
