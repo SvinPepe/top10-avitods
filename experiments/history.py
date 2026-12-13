@@ -36,10 +36,15 @@ def verdict(metrics, recall):
     return "promising" if low > 0 else "inconclusive"
 
 
-def evidence(paths):
+def evidence(paths, cache=None):
     path = paths.file("comparison", STUDY)
     csv = path.with_name("per_search.csv")
     frozen = paths.file("select", preconfirm.PARENT)
+    # Hash even on a hit. Never reuse the bootstrap verification after a file change.
+    fingerprint = dict(report_sha256=sha(path), per_search_sha256=sha(csv), parent_sha256=sha(frozen),
+                       script_sha256=sha(Path(preconfirm.__file__)), protocol_sha256=sha(PROTOCOL))
+    if cache is not None and cache.get("evidence_key") == fingerprint:
+        return cache["evidence"]
     original, report = read_json(frozen), read_json(path)
     if not (original["stage"] == "select" and original["passed"] is True
             and original["run_id"] == report["parent"] == preconfirm.PARENT
@@ -50,10 +55,7 @@ def evidence(paths):
             and report["run_id"] == STUDY and report["split"] == [[0], 2]
             and report["stage"] == "preconfirm" and report["access_stage"] == "select"
             and report["complete"] is True and not report["git"]["status"]
-            and report["parent_sha256"] == sha(frozen)
-            and report["per_search_sha256"] == sha(csv)
-            and report["script_sha256"] == sha(Path(preconfirm.__file__))
-            and report["protocol_sha256"] == sha(PROTOCOL)):
+            and all(report[k] == value for k, value in fingerprint.items() if k != "report_sha256")):
         raise ValueError("Unverified day-2 comparison")
     values = pd.read_csv(csv, index_col="search_id", dtype={"search_id": "string"},
                          keep_default_na=False, converters={k: float for k in ("pctr", *IDEAS)})
@@ -78,12 +80,27 @@ def evidence(paths):
             raise ValueError(f"Inconsistent result: {name}")
     if preconfirm.recommend(rows, values) != report["recommendation"]:
         raise ValueError("Inconsistent recommendation")
+    if cache is not None:
+        cache.update(evidence_key=fingerprint, evidence=(report, values))
     return report, values
 
 
-def bootstrap(db, paths):
+def signals(row):
+    """Only small aggregate diagnostics go into SQLite. Keep full precision on disk."""
+    return {name: [part["n"], part["delta"]] for name, part in row["vs_control"].items()
+            if name in ("contact", "history_0", "history_1", "digits") and part["n"]}
+
+
+def contrast(values, reference):
+    if not values.index.equals(reference.index) or len(values) < 2:
+        raise ValueError("Inconsistent cohorts")
+    diff = values - reference
+    return {"delta": float(diff.mean()), "se": float(diff.std(ddof=1) / np.sqrt(len(diff)))}
+
+
+def bootstrap(db, paths, cache=None):
     path = paths.file("comparison", STUDY)
-    report, _ = evidence(paths)
+    report, values = evidence(paths, cache)
     artifacts = {"report": str(path), "per_search": str(path.with_name("per_search.csv"))}
     summary = path.with_name("results.md")
     if summary.exists():
@@ -102,15 +119,23 @@ def bootstrap(db, paths):
                    (STUDY, report["recommendation"], notes))
         for name, (parent, sources, title) in IDEAS.items():
             run = f"{STUDY}-{name}"
-            old = db.execute("SELECT manifest FROM runs WHERE id=?", (run,)).fetchone()
+            metrics = compact(rows[name], "adjusted")
+            metrics["slices_vs_E11"] = signals(rows[name])
+            if name == "H3":
+                metrics["contrasts"] = {k: contrast(values[name], values[k]) for k in (parent, *sources)}
+            old = db.execute("SELECT manifest,metrics FROM runs WHERE id=?", (run,)).fetchone()
             if old:
                 if old["manifest"] != memory.encode(manifest):
                     raise ValueError("Already indexed a different report")
+                # Backfill the original five rows in journals created before compact briefs.
+                if old["metrics"] == memory.encode(compact(rows[name], "adjusted")):
+                    db.execute("UPDATE runs SET metrics=? WHERE id=?", (memory.encode(metrics), run))
+                elif old["metrics"] != memory.encode(metrics):
+                    raise ValueError("Indexed metrics differ from the comparison")
                 continue
             config = dict(report["config"], features=rows[name]["features"],
                           offset=name == "H4", trained_trees=rows[name]["trained_trees"])
             memory.insert_idea(db, name, parent, sources, title, STUDY, config)
-            metrics = compact(rows[name], "adjusted")
             result = ("control" if name == CONTROL else
                       verdict(metrics, rows[CONTROL]["contact_recall"]))
             db.execute("""INSERT INTO runs(id,idea,status,manifest,metrics,verdict)

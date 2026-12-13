@@ -15,15 +15,18 @@ def main(argv=None, paths=Paths()):
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("bootstrap", help="Verify and index preconfirm-001 without training")
     commands.add_parser("tree", help="Display lineage and outcomes")
-    commands.add_parser("brief", help="Return JSON for the next research cycle")
+    brief = commands.add_parser("brief", help="Return JSON for the next research cycle")
+    brief.add_argument("--compact", action="store_true", help="Bounded day-2 summary for Codex")
     auto = commands.add_parser("cycle", help="Run a bounded research cycle via Codex CLI")
     auto.add_argument("--id", required=True)
     auto.add_argument("--focus", required=True)
     auto.add_argument("--budget", type=int, default=0, help="Maximum fit attempts, default 0")
-    auto.add_argument("--researchers", type=int, choices=[1, 2], default=2)
-    auto.add_argument("--web", choices=agents.WEB_MODES, default="cached",
-                      help="Public literature search only, default cached")
-    auto.add_argument("--patience", type=int, default=2, help="Stop after N rounds without progress")
+    auto.add_argument("--batch-size", type=int, choices=[1, 2], default=2)
+    auto.add_argument("--ideas", nargs="+", help="Only these pending IDs in order, no Codex calls")
+    auto.add_argument("--researchers", type=int, choices=[1, 2], help="Opt in to the multi-step panel")
+    auto.add_argument("--web", choices=agents.WEB_MODES,
+                      help="Public literature search (cached/live enables panel mode)")
+    auto.add_argument("--patience", type=int, default=2, help="Stop after N fits without progress")
     auto.add_argument("--dry-run", action="store_true", help="Preview only, no model calls or writes")
     commands.add_parser("cycle-show", help="Show the persisted decisions and budget").add_argument("id")
     agent = commands.add_parser("task", help="Render a subagent task as JSON, without launching it")
@@ -49,7 +52,8 @@ def main(argv=None, paths=Paths()):
         return
     if args.action == "cycle":
         from . import cycle
-        options = cycle.settings(args.id, args.focus, args.budget, args.patience, args.researchers, args.web)
+        options = cycle.settings(args.id, args.focus, args.budget, args.patience, args.researchers,
+                                 args.web, batch_size=args.batch_size, ideas=args.ideas or ())
         if args.dry_run:
             print(json.dumps(cycle.preview(paths, options), ensure_ascii=False, indent=2))
             return
@@ -62,6 +66,10 @@ def main(argv=None, paths=Paths()):
         elif args.action == "cycle-show":
             from .cycle import show
             result = show(db, args.id)
+        elif args.action == "brief" and args.compact:
+            from .adaptive import compact
+            print(json.dumps(compact(db), ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+            return
         elif args.action == "brief":
             result = dict(control="E11", split=[[0], 2],
                           studies=[dict(s) for s in db.execute("SELECT * FROM studies")],

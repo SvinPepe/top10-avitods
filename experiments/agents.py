@@ -30,12 +30,16 @@ CHANGES = record(features={"type": ["array", "null"], "items": TEXT},
                  offset={"type": ["boolean", "null"]},
                  depth={"type": ["integer", "null"]}, trees={"type": ["integer", "null"]},
                  learning_rate={"type": ["number", "null"]}, l2_leaf_reg={"type": ["number", "null"]})
+PROPOSAL = record(parent=TEXT, sources=STRINGS, hypothesis=TEXT, changes=CHANGES)
+BATCH = record(reason=TEXT, reuse=STRINGS, proposals={"type": "array", "items": PROPOSAL})
 SCHEMAS = {
+    "batch": BATCH,
+    "critic": BATCH,
     "plan": record(questions=STRINGS, reason=TEXT,
                    topic={"type": "string", "enum": ["none", *TOPICS]}),
     "literature": record(references={"type": "array", "items": record(
         title=TEXT, url=TEXT, finding=TEXT, limitation=TEXT)}),
-    "propose": record(parent=TEXT, sources=STRINGS, hypothesis=TEXT, changes=CHANGES),
+    "propose": PROPOSAL,
     "rank": record(ranking={"type": "array", "items": record(
         id=TEXT, priority={"type": "integer", "minimum": 0, "maximum": 5}, reason=TEXT)}),
     "review": record(decision={"type": "string", "enum": ["explore", "park", "stop", "retest"]},
@@ -79,6 +83,24 @@ parent. sources — дополнительные ID, без parent. В hypothesi
 park откладывает ветку, stop завершает цикл, retest запрашивает отдельный повтор и завершает цикл.""",
 }
 
+BATCH_TASK = """
+Выбери по focus до slots независимых проверок суммарно. Сначала reuse (ID из queue),
+затем proposals (новые), в порядке приоритета. Если пользы нет, верни два пустых списка.
+В reason кратко укажи наблюдение и причину выбора. В карточках config и delta относятся к E11,
+slices = [число выдач, Δ к E11], vs = [Δ к указанной модели, парная SE]. При сбое цифры
+относятся к предыдущему успеху. leads — разные ветки по Δ−SE, это подсказка для поиска.
+Учитывай Recall, перенос без истории, малые срезы и прошлые неудачи. Предпочитай дешёвые
+абляции, не повторяй опыты. Для каждой новой идеи возьми измеренного parent из сводки,
+измени ровно одно поле относительно него. sources — другие измеренные ID. В hypothesis
+кратко опиши механизм, срез, риск и условие опровержения. null сохраняет параметр.
+features полностью заменяет дополнения из allowed_features, offset — поправка к logit(pctr).
+depth 1–10, trees 1–300, learning_rate в (0,1], l2_leaf_reg в (0,100].
+"""
+STEPS["batch"] = "Ты исследователь CatBoost CPU." + BATCH_TASK
+STEPS["critic"] = """Ты независимый критик. Поиск остановился в развитии.
+Проверь допущения по данным, предложи смену механизма в рамках focus или остановись.
+Не трать остаток бюджета на мелкую подстройку той же идеи.""" + BATCH_TASK
+
 
 def executable():
     binary = shutil.which("codex.exe" if os.name == "nt" else "codex")
@@ -98,7 +120,7 @@ def executable():
 def command(stage, web="disabled"):
     if web not in WEB_MODES or (stage != "literature" and web != "disabled"):
         raise ValueError("Web access is restricted to the public literature step")
-    model, effort = PROFILES["researcher" if stage in ("literature", "propose") else "lead"]
+    model, effort = PROFILES["researcher" if stage in ("literature", "propose", "batch") else "lead"]
     args = [executable(), "exec", "--model", model, "-c", f"model_reasoning_effort={effort}",
             "--ephemeral", "--ignore-user-config", "--sandbox", "read-only",
             "--skip-git-repo-check", "-c", f"web_search={web}"]
@@ -115,7 +137,8 @@ def ask(stage, context):
         web = context["web"]
         prompt = STEPS[stage] + "\n" + TOPICS[context["topic"]]
     else:
-        prompt = COMMON + STEPS[stage] + "\n" + json.dumps(context, ensure_ascii=False, allow_nan=False)
+        prompt = COMMON + STEPS[stage] + "\n" + json.dumps(
+            context, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     with tempfile.TemporaryDirectory(prefix="research-") as temp:
         folder = Path(temp)
         (folder / "schema.json").write_text(json.dumps(SCHEMAS[stage]), encoding="utf-8")

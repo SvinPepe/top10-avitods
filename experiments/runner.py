@@ -10,10 +10,10 @@ import traceback
 import numpy as np
 import pandas as pd
 
-from avitods.config import DATA, git_state, save_json, sha
-from avitods.data import frozen, load_train, make_split
+from avitods.config import DATA, git_state, read_json, save_json, sha
+from avitods.data import authorize, frozen, load_train, make_split
 from avitods.features import dataset, fit_feature_schema
-from avitods.metrics import diagnostics, evaluate, slices
+from avitods.metrics import breakdown, diagnostics, evaluate, slices
 from avitods.pipeline import base_scores, manifest, model_checksum, score_hash, verify_machine
 from . import history, memory, preconfirm
 
@@ -58,6 +58,11 @@ def propose(db, paths, proposal):
     paths.file("comparison", name)  # Apply the project's ID policy.
     parent = memory.get_idea(db, proposal["parent"])
     config = candidate(parent["config"], proposal["changes"])
+    # Reverting H4 (or removing H1/H2) must identify the existing E11, including
+    # its historical training length, rather than register another 200-tree prefix.
+    control = memory.get_idea(db, history.CONTROL)["config"]
+    if dict(config, trained_trees=control["trained_trees"]) == control:
+        config = control
     sources = proposal.get("sources", [])
     if not isinstance(sources, list) or not all(isinstance(v, str) for v in sources):
         raise ValueError("Expected a list of sources")
@@ -71,17 +76,7 @@ def propose(db, paths, proposal):
     return memory.get_idea(db, name)
 
 
-def features(frame, schema, config, training=False):
-    data = dataset(frame, schema, training=training)
-    if config["features"]:
-        raw = frame.loc[data.X.index].drop(columns="target", errors="ignore")
-        extra = preconfirm.extra_features(raw)[config["features"]]
-        x = pd.concat([data.X, extra], axis=1)
-        data = replace(data, X=x, feature_names=list(x))
-    return data
-
-
-def measure(paths, run_id, config, original, control, folder):
+def prepare(paths, run_id, config, original, control):
     train, val = make_split(load_train("select", run_id, paths), "select")
     base = base_scores(val, paths)
     if (not base.index.equals(control.index)
@@ -90,8 +85,60 @@ def measure(paths, run_id, config, original, control, folder):
     schema = fit_feature_schema(train.drop(columns="target"), config)
     if schema != original["schemas"]["ABC"]:
         raise ValueError("Changed training schema")
-    learn = features(train, schema, config, training=True)
-    test = features(val.drop(columns="target"), schema, config)
+    learn = dataset(train, schema, training=True)
+    test = dataset(val.drop(columns="target"), schema)
+    masks = slices(val, base.index)
+    digits = val["query"].str.contains(r"\d", na=False).groupby(val.search_id).any().loc[base.index]
+    masks.update(digits=digits, no_digits=~digits)
+    return dict(learn=learn, test=test, base=base, masks=masks, val=val,
+                raw_train=train.loc[learn.X.index].drop(columns="target"))
+
+
+def matrices(parts, columns):
+    train, test = parts["learn"], parts["test"]
+    if not columns:
+        return train, test
+    if "extra" not in parts:
+        parts["extra"] = (preconfirm.extra_features(parts.pop("raw_train")),
+                          preconfirm.extra_features(parts["val"].drop(columns="target")))
+
+    def extend(data, extra):
+        if not data.X.index.equals(extra.index):
+            raise ValueError("Misaligned extra features")
+        x = pd.concat([data.X, extra[columns]], axis=1)
+        return replace(data, X=x, feature_names=list(x))
+
+    a, b = parts["extra"]
+    return extend(train, a), extend(test, b)
+
+
+def parent_scores(db, paths, parent, control, checksum):
+    if parent in history.IDEAS:
+        return f"{history.STUDY}-{parent}", control[parent]
+    row = db.execute("""SELECT id,manifest,metrics FROM runs WHERE idea=? AND status='completed'
+                        ORDER BY rowid DESC LIMIT 1""", (parent,)).fetchone()
+    if row is None:
+        return None  # Manual proposals may have an unmeasured parent.
+    folder = paths.outputs / "research" / "runs" / row["id"]
+    record = json.loads(row["manifest"])
+    report = read_json(folder / "report.json")
+    csv = folder / "per_search.csv"
+    if (record["control_sha256"] != checksum or not report["complete"]
+            or report["run_id"] != row["id"] or report["idea"]["id"] != parent
+            or record.get("per_search_sha256", report["result"]["per_search_sha256"]) != sha(csv)):
+        raise ValueError("Changed parent scores")
+    values = pd.read_csv(csv, index_col="search_id", dtype={"search_id": "string"},
+                         keep_default_na=False, converters={"candidate": float})
+    if (list(values) != ["candidate"] or not values.index.equals(control.index)
+            or not values.candidate.between(0, 1 + 1e-12).all()
+            or abs(values.candidate.mean() - json.loads(row["metrics"])["ndcg"]) > 1e-12):
+        raise ValueError("Invalid parent cohort or NDCG")
+    return row["id"], values.candidate
+
+
+def measure(run_id, config, parts, control, folder, parent):
+    val, base, masks = parts["val"], parts["base"], parts["masks"]
+    learn, test = matrices(parts, config["features"])
     variant = "H4" if config["offset"] else history.CONTROL
     print("Fitting", run_id, config["trained_trees"], "trees", flush=True)
     start = perf_counter()
@@ -100,7 +147,12 @@ def measure(paths, run_id, config, original, control, folder):
     scores = preconfirm.predict(model, test, config["trees"], variant)
     predicted = perf_counter()
     _, values = evaluate(test.keys, val.target, scores)
-    row = diagnostics(val, scores, values, base, slices(val, base.index))
+    row = diagnostics(val, scores, values, base, masks)
+    row["vs_control"] = breakdown(values, control[history.CONTROL], masks)
+    if parent:
+        run, reference = parent
+        row["vs_parent"] = dict(run=run, **history.contrast(values, reference),
+                                slices=breakdown(values, reference, masks))
     paired = preconfirm.paired(values, control[history.CONTROL])
     # The historical four-way correction belongs only to preconfirm-001.
     del paired["adjusted"]
@@ -119,10 +171,10 @@ def check_open(paths):
             raise PermissionError("Day-2 exploration is closed")
 
 
-def execute(db, paths, record, folder):
+def execute(db, paths, record, folder, cache):
     run_id = record["run_id"]
     original = frozen(paths, preconfirm.PARENT)
-    previous, control = history.evidence(paths)
+    previous, control = history.evidence(paths, cache)
     indexed = db.execute("SELECT manifest FROM runs WHERE id=?",
                          (f"{history.STUDY}-{history.CONTROL}",)).fetchone()
     checksum = sha(paths.file("comparison", history.STUDY))
@@ -137,13 +189,33 @@ def execute(db, paths, record, folder):
                   parent_id=previous["parent_id"], parent_sha256=previous["parent_sha256"])
     save_json(folder / "report.json", record)
     check_open(paths)
-    row = measure(paths, run_id, record["idea"]["config"], original, control, folder)
+    idea = record["idea"]
+    parent = parent_scores(db, paths, idea["parent"], control, checksum)
+    # A cache lives only inside one locked cycle. Re-authorize every run ID,
+    # including hits, and fail closed on any mismatch with the original snapshot.
+    key = (paths, data["inputs"], data["git"], data["split"], cache["evidence_key"])
+    if "parts" in cache:
+        authorize("select", run_id, paths)
+        if cache["key"] != key:
+            raise RuntimeError("Research inputs changed during cycle")
+        record["reused_from"] = cache["prepared_by"]
+    else:
+        parts = prepare(paths, run_id, idea["config"], original, control)
+        cache.update(key=key, parts=parts, prepared_by=run_id)
+    check_open(paths)
+    row = measure(run_id, idea["config"], cache["parts"], control, folder, parent)
     check_open(paths)
     if (git_state() != record["git"]
             or sha(paths.file("select", preconfirm.PARENT)) != previous["parent_sha256"]
-            or sha(paths.file("comparison", history.STUDY)) != checksum):
+            or sha(paths.file("comparison", history.STUDY)) != checksum
+            or sha(paths.file("comparison", history.STUDY).with_name("per_search.csv"))
+            != previous["per_search_sha256"]):
         raise RuntimeError("Code or control changed during execution")
     metrics = history.compact(row, "ci95")
+    record["per_search_sha256"] = row["per_search_sha256"]
+    metrics["slices_vs_E11"] = history.signals(row)
+    if parent and idea["parent"] != history.CONTROL:
+        metrics["contrasts"] = {idea["parent"]: {k: row["vs_parent"][k] for k in ("delta", "se")}}
     if not math.isfinite(metrics["ndcg"]):
         raise ValueError("Non-finite NDCG")
     result = history.verdict(metrics, previous["results"][history.CONTROL]["contact_recall"])
@@ -152,7 +224,7 @@ def execute(db, paths, record, folder):
     return metrics, result
 
 
-def run(db, paths, name, run_id):
+def run(db, paths, name, run_id, *, cache=None):
     idea = memory.get_idea(db, name)
     paths.file("comparison", run_id)
     check_open(paths)
@@ -173,7 +245,7 @@ def run(db, paths, name, run_id):
               redirect_stdout(log), redirect_stderr(log)):
             try:
                 print(memory.encode(record), flush=True)
-                metrics, result = execute(db, paths, record, folder)
+                metrics, result = execute(db, paths, record, folder, {} if cache is None else cache)
             except BaseException:
                 traceback.print_exc()
                 raise

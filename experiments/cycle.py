@@ -4,28 +4,42 @@ import json
 import re
 
 from avitods.config import DATA, git_state, read_json
-from . import agents, history, memory, preconfirm, runner
+from . import adaptive, agents, history, memory, preconfirm, runner
 from .roles import PROFILES
 
 
-def settings(name, focus, budget, patience, researchers, web="cached"):
+def settings(name, focus, budget, patience, researchers=None, web=None, *, batch_size=2, ideas=()):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}", name) or not focus.strip():
         raise ValueError("Supply a cycle ID up to 40 characters and a nonempty focus")
-    if budget < 0 or patience < 1 or researchers not in (1, 2):
-        raise ValueError("Expected budget >= 0, patience >= 1 and one or two researchers")
+    if budget < 0 or patience < 1 or researchers not in (None, 1, 2) or batch_size not in (1, 2):
+        raise ValueError("Expected budget >= 0, patience >= 1 and batch size and researchers in 1..2")
+    profiles = {k: list(v) for k, v in PROFILES.items()}
+    if researchers is None and web in (None, "disabled"):
+        if len({i.lower() for i in ideas}) != len(ideas):
+            raise ValueError("Repeated idea")
+        return dict(id=name, focus=focus, budget=budget, patience=patience,
+                    mode="queue" if ideas else "adaptive", batch_size=batch_size, ideas=list(ideas),
+                    web="disabled", max_calls=0 if ideas else max(1, budget), profiles=profiles)
+    if ideas or batch_size != 2:
+        raise ValueError("Batch options are incompatible with panel mode")
+    researchers = researchers or 2
+    web = web or "cached"
     if web not in agents.WEB_MODES:
         raise ValueError("Unsupported web mode")
     calls = 2 + researchers + int(web != "disabled")
     return dict(id=name, focus=focus, budget=budget, patience=patience, researchers=researchers,
-                web=web, max_calls=calls * max(1, budget) + budget, profiles=PROFILES)
+                mode="panel", web=web, max_calls=calls * max(1, budget) + budget, profiles=profiles)
 
 
 def preview(paths, options):
     runner.check_open(paths)
     history.evidence(paths)
-    steps = ["plan"] + (["literature"] if options["web"] != "disabled" else [])
-    return dict(options, status="preview", codex=agents.executable(),
-                steps=steps + ["propose", "rank"] + (["run", "review"] if options["budget"] else []),
+    if options["mode"] == "panel":
+        steps = ["plan"] + (["literature"] if options["web"] != "disabled" else []) + ["propose", "rank"]
+    else:
+        steps = [options["mode"]]
+    return dict(options, status="preview", codex=agents.executable() if options["max_calls"] else None,
+                steps=steps + (["run", "review"] if options["budget"] else []),
                 clean_git=not git_state()["status"], attempts=0, calls=0)
 
 
@@ -48,8 +62,7 @@ def context(db, state):
     queue = []
     for item in memory.brief(db):
         config = item["config"]
-        spec = {k: config["params"][k] for k in ("depth", "learning_rate", "l2_leaf_reg")}
-        spec.update({k: config[k] for k in ("trees", "features", "offset")})
+        spec = adaptive.spec(config)
         idea = dict(id=item["id"], parent=item["parent"], sources=item["sources"],
                     hypothesis=item["hypothesis"], config=spec, references=item["references"])
         if item["runs"]:
@@ -74,12 +87,19 @@ def fields(value, keys, strings=()):
             raise ValueError(f"Expected nonempty {key}")
 
 
-def register(db, paths, name, answer, papers):
+def register(db, paths, name, answer, papers, measured=None, role="researcher"):
     fields(answer, agents.SCHEMAS["propose"]["required"], ("parent", "hypothesis"))
     fields(answer["changes"], agents.CHANGES["required"])
     changes = {k: v for k, v in answer["changes"].items() if v is not None}
-    proposal = dict(answer, id=name, author=PROFILES["researcher"][0], changes=changes)
+    proposal = dict(answer, id=name, author=PROFILES[role][0], changes=changes)
     try:
+        if measured is not None:
+            if (answer["parent"] not in measured or not isinstance(answer["sources"], list)
+                    or any(not isinstance(s, str) or s not in measured for s in answer["sources"])):
+                raise ValueError("Use measured parents and sources from the brief")
+            parent = memory.get_idea(db, answer["parent"])["config"]
+            if len(adaptive.changes(runner.candidate(parent, changes), parent)) != 1:
+                raise ValueError("Change exactly one setting per adaptive proposal")
         runner.propose(db, paths, dict(proposal, references=papers))
     except ValueError as exc:
         return dict(proposal=proposal, rejected=str(exc))
@@ -156,7 +176,52 @@ def select(db, paths, state, turn, ask):
     return None
 
 
-def attempt(db, paths, state, turn, ask):
+def batch(db, paths, state, turn, ask):
+    left = state["budget"] - state["attempts"]
+    slots = min(state["batch_size"], left or state["batch_size"], state["patience"] - state["stale"])
+    if state["mode"] == "queue":
+        start = state["attempts"]
+        return state["ideas"][start:start + slots]
+    snapshot = adaptive.compact(db)
+    stage = "batch"
+    if not state.get("critic_used"):
+        if state["stale"] >= 2:
+            stage = "critic"
+            slots = 1
+            state["critic_used"] = True
+        else:
+            slots = min(slots, 2 - state["stale"])
+    payload = dict(snapshot, focus=state["focus"], remaining=left, slots=slots, stale=state["stale"])
+    turn.update(stage=stage, slots=slots, suggestions=[])
+    reserve_calls(db, state)
+    answer = ask(stage, payload)
+    fields(answer, agents.BATCH["required"], ("reason",))
+    reuse, proposals = answer["reuse"], answer["proposals"]
+    if (not isinstance(reuse, list) or not isinstance(proposals, list)
+            or len(reuse) + len(proposals) > slots or any(i not in snapshot["queue"] for i in reuse)
+            or len(reuse) != len(set(reuse))):
+        raise ValueError("Invalid batch size or pending IDs")
+    runner.check_open(paths)
+    turn["reason"] = answer["reason"]
+    measured = {i["id"] for i in snapshot["ideas"] if "delta" in i}
+    selected = []
+    for name in reuse:
+        parent = memory.get_idea(db, name)["parent"]
+        if not db.execute("SELECT 1 FROM runs WHERE idea=? AND status='completed'", (parent,)).fetchone():
+            turn["suggestions"].append(dict(id=name, rejected="Unmeasured parent"))
+            continue
+        selected.append(name)
+    for index, proposal in enumerate(proposals, 1):
+        name = f"{turn['id']}-q{index}"
+        role = "lead" if stage == "critic" else "researcher"
+        suggestion = register(db, paths, name, proposal, [], measured, role)
+        turn["suggestions"].append(suggestion)
+        if "registered" in suggestion:
+            selected.append(name)
+    return selected
+
+
+def attempt(db, paths, state, turn, ask, cache):
     runner.check_open(paths)
     if git_state() != state["git"]:
         raise RuntimeError("Code changed during the research cycle")
@@ -165,17 +230,22 @@ def attempt(db, paths, state, turn, ask):
     state["attempts"] += 1
     turn["run"] = turn["id"]
     save(db, state)  # Charge before fitting. A failed fit is never retried implicitly.
-    result = runner.run(db, paths, turn["selected"], turn["run"])
+    result = runner.run(db, paths, turn["selected"], turn["run"], cache=cache)
     report = read_json(paths.outputs / "research" / "runs" / turn["run"] / "report.json")
-    turn["result"] = dict(idea=turn["selected"], verdict=result["verdict"],
-                          metrics=result["metrics"], slices=report["result"]["slices"])
+    turn["result"] = dict(idea=turn["selected"], verdict=result["verdict"], metrics=result["metrics"])
+    if "reused_from" in report:
+        turn["reused_from"] = report["reused_from"]
     delta = result["metrics"]["delta"]
     if result["verdict"] == "promising" and delta > state["best_delta"]:
         state.update(best_delta=delta, stale=0)
     else:
         state["stale"] += 1
-    reserve_calls(db, state)
-    review = ask("review", dict(context(db, state), result=turn["result"]))
+    if state["mode"] == "panel":
+        turn["result"]["slices"] = report["result"]["slices"]
+        reserve_calls(db, state)
+        review = ask("review", dict(context(db, state), result=turn["result"]))
+    else:
+        review = adaptive.review(result)
     fields(review, agents.SCHEMAS["review"]["required"], ("decision", "conclusion", "next_step"))
     if review["decision"] not in ("explore", "park", "stop", "retest"):
         raise ValueError("Invalid lead decision")
@@ -202,25 +272,50 @@ def run(db, paths, options, *, ask=None):
         git = git_state()
         if options["budget"] and paths.data == DATA and git["status"]:
             raise PermissionError("Commit changes before real experiments")
-        history.bootstrap(db, paths)
+        cache = {}
+        history.bootstrap(db, paths, cache)
+        if options["mode"] == "queue":
+            for name in options["ideas"]:
+                key = memory.get_idea(db, name)["id"]
+                if db.execute("SELECT 1 FROM runs WHERE idea=?", (key,)).fetchone():
+                    raise ValueError(f"{name} already attempted. Use run for explicit repeats")
+        best = db.execute("""SELECT max(json_extract(metrics,'$.delta')) FROM runs
+                             WHERE verdict='promising'""").fetchone()[0]
         state = dict(options, status="running", git=git, attempts=0, calls=0, stale=0,
-                     best_delta=0.0, rounds=[])
+                     best_delta=best or 0.0, rounds=[])
         with db:
             # Holding the exclusive worker lock proves that older controllers have exited.
             db.execute("""UPDATE cycles SET state=json_set(state,'$.status','interrupted')
                           WHERE json_extract(state,'$.status')='running'""")
             db.execute("INSERT INTO cycles(id,state) VALUES(?,?)", (state["id"], memory.encode(state)))
         try:
-            for index in range(1, max(1, state["budget"]) + 1):
+            reason = None
+            while not reason:
                 runner.check_open(paths)
+                index = state["attempts"] + 1
                 turn = dict(id=f"{state['id']}-r{index:03d}")
                 state["rounds"].append(turn)
-                reason = select(db, paths, state, turn, ask)
-                if not reason:
-                    reason = (attempt(db, paths, state, turn, ask) if state["budget"]
-                              else "planning_only")
-                if reason:
+                if state["mode"] == "panel":
+                    reason = select(db, paths, state, turn, ask)
+                    if reason:
+                        break
+                    selected = [turn["selected"]]
+                else:
+                    selected = batch(db, paths, state, turn, ask)
+                    turn["batch"] = selected
+                if not selected:
+                    reason = "no_candidates"
                     break
+                first = turn["id"]
+                for offset, name in enumerate(selected):
+                    if offset:
+                        turn = dict(id=f"{state['id']}-r{index + offset:03d}", batch_of=first)
+                        state["rounds"].append(turn)
+                    turn["selected"] = name
+                    reason = (attempt(db, paths, state, turn, ask, cache) if state["budget"]
+                              else "planning_only")
+                    if reason:
+                        break
             state.update(status="completed", reason=reason)
         except BaseException as exc:
             state.update(status="interrupted" if isinstance(exc, KeyboardInterrupt) else "failed",
