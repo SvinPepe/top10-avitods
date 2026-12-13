@@ -14,7 +14,7 @@ from avitods.data import authorize, frozen, load_train, make_split
 from avitods.features import dataset, fit_feature_schema
 from avitods.metrics import breakdown, diagnostics, evaluate, slices
 from avitods.pipeline import base_scores, manifest, model_checksum, score_hash, verify_machine
-from . import component, history, lexical, memory, preconfirm
+from . import component, history, lexical, lgb_offset, memory, preconfirm
 
 
 def candidate(parent, changes):
@@ -22,6 +22,13 @@ def candidate(parent, changes):
     config = dict(parent, params=parent["params"].copy())
     if not isinstance(changes, dict):
         raise ValueError("Expected a changes object")
+    if "comparison" in parent:
+        raise ValueError("Use the original CatBoost parent for comparisons")
+    if "comparison" in changes:
+        if (len(changes) != 1 or not parent["offset"] or
+                changes["comparison"] not in (lgb_offset.SOLO, lgb_offset.BLEND)):
+            raise ValueError("Expected an isolated offset comparison")
+        return dict(config, comparison=changes["comparison"])
     for key, value in changes.items():
         if key == "features":
             config[key] = lexical.normalize(value)
@@ -137,17 +144,47 @@ def parent_scores(db, paths, parent, control, checksum):
     return row["id"], values.candidate
 
 
-def measure(run_id, config, parts, control, folder, parent):
+def measure(run_id, config, parts, control, folder, parent, expected_hash=None):
     val, base, masks = parts["val"], parts["base"], parts["masks"]
     learn, test = matrices(parts, config["features"])
-    print("Fitting", run_id, config["trained_trees"], "trees", flush=True)
+    mode = config.get("comparison")
+    solo = mode == lgb_offset.SOLO
+    library = "lightgbm" if solo else "catboost"
+    trees = lgb_offset.TREES if solo else config["trained_trees"]
+    print("Fitting", run_id, library, trees, "trees", flush=True)
     start = perf_counter()
-    model = component.fit(learn, config)
+    model = lgb_offset.fit(learn) if solo else component.fit(learn, config)
     trained = perf_counter()
-    scores = component.predict(model, test, config)
+    scores = lgb_offset.predict(model, test) if solo else component.predict(model, test, config)
+    comparison = {}
+    if mode:
+        original = dict(config)
+        original.pop("comparison")
+        comparison.update(lgb_params=lgb_offset.lightgbm.PARAMS, lgb_trees=lgb_offset.TREES,
+                          fitted_library=library, fitted_trees=trees,
+                          cat_prediction_sha256=expected_hash)
+        if solo:
+            parts["lgb_cache"] = dict(parent=original, scores=scores, hash=score_hash(scores),
+                                      run=run_id)
+        else:
+            cached = parts.get("lgb_cache")
+            scores, equal = lgb_offset.evaluate_blend(test, scores, expected_hash, cached, original)
+            comparison.update(lgb_run=cached["run"], lgb_prediction_sha256=cached["hash"],
+                              cat_lgb_weights=lgb_offset.WEIGHTS)
     predicted = perf_counter()
     _, values = evaluate(test.keys, val.target, scores)
     row = diagnostics(val, scores, values, base, masks)
+    if mode:
+        row["comparison"] = comparison
+    if mode == lgb_offset.BLEND:
+        _, alt = evaluate(test.keys, val.target, equal)
+        diagnostic = diagnostics(val, equal, alt, base, masks)
+        diagnostic.update(vs_parent=history.contrast(alt, parent[1]),
+                          slices_vs_parent=breakdown(alt, parent[1], masks),
+                          prediction_sha256=score_hash(equal))
+        comparison["equal_rank"] = diagnostic
+        alt.to_csv(folder / "equal_rank.csv", index_label="search_id", header=["candidate"], mode="x")
+        comparison["equal_sha256"] = sha(folder / "equal_rank.csv")
     row["vs_control"] = breakdown(values, control[history.CONTROL], masks)
     if parent:
         run, reference = parent
@@ -159,7 +196,7 @@ def measure(run_id, config, parts, control, folder, parent):
     csv = folder / "per_search.csv"
     values.to_csv(csv, index_label="search_id", header=["candidate"], mode="x")
     row.update(paired=paired, features=learn.feature_names, fit_seconds=trained - start,
-               predict_seconds=predicted - trained, model_sha256=model_checksum(model, "catboost"),
+               predict_seconds=predicted - trained, model_sha256=model_checksum(model, library),
                prediction_sha256=score_hash(scores), per_search_sha256=sha(csv))
     return row
 
@@ -206,7 +243,17 @@ def execute(db, paths, record, folder, cache):
         parts = prepare(paths, run_id, idea["config"], original, control)
         cache.update(key=key, parts=parts, prepared_by=run_id)
     check_open(paths)
-    row = measure(run_id, idea["config"], cache["parts"], control, folder, parent)
+    expected_hash = None
+    if "comparison" in idea["config"]:
+        if not parent or idea["parent"] in history.IDEAS:
+            raise ValueError("Expected a measured research parent")
+        source = read_json(folder.parent / parent[0] / "report.json")
+        if dict(source["idea"]["config"], comparison=idea["config"]["comparison"]) != idea["config"]:
+            raise ValueError("Comparison configuration differs from the measured parent")
+        expected_hash = source["result"]["prediction_sha256"]
+        if idea["config"]["comparison"] == lgb_offset.BLEND and "lgb_cache" not in cache["parts"]:
+            raise ValueError("Run LightGBM first in the same cycle")
+    row = measure(run_id, idea["config"], cache["parts"], control, folder, parent, expected_hash)
     check_open(paths)
     if (git_state() != record["git"]
             or sha(paths.file("select", preconfirm.PARENT)) != previous["parent_sha256"]

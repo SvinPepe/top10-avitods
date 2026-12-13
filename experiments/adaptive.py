@@ -6,7 +6,8 @@ from . import formulas, history, preconfirm
 
 
 def spec(config):
-    return {**{k: config["params"][k] for k in ("depth", "learning_rate", "l2_leaf_reg")},
+    return {**({"comparison": config["comparison"]} if "comparison" in config else {}),
+            **{k: config["params"][k] for k in ("depth", "learning_rate", "l2_leaf_reg")},
             **{k: config[k] for k in ("trees", "features", "offset")}}
 
 
