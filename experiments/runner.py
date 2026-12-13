@@ -1,6 +1,5 @@
 """Run one registered candidate against the reproduced E11 day-2 scores."""
 from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -15,7 +14,7 @@ from avitods.data import authorize, frozen, load_train, make_split
 from avitods.features import dataset, fit_feature_schema
 from avitods.metrics import breakdown, diagnostics, evaluate, slices
 from avitods.pipeline import base_scores, manifest, model_checksum, score_hash, verify_machine
-from . import formulas, history, memory, preconfirm
+from . import component, formulas, history, memory, preconfirm
 
 
 def candidate(parent, changes):
@@ -94,18 +93,12 @@ def matrices(parts, columns):
     train, test = parts["learn"], parts["test"]
     if not columns:
         return train, test
-    needs_extra = any(field in formulas.EXTRA for name in columns for field in name.split("__"))
-    if needs_extra and "extra" not in parts:
+    if component.needs_extra(columns) and "extra" not in parts:
         parts["extra"] = (preconfirm.extra_features(parts.pop("raw_train")),
                           preconfirm.extra_features(parts["val"].drop(columns="target")))
 
-    def extend(data, extra):
-        additions = formulas.build(data.X, data.keys.search_id, extra, columns)
-        x = pd.concat([data.X, additions], axis=1)
-        return replace(data, X=x, feature_names=list(x))
-
     a, b = parts.get("extra", (None, None))
-    return extend(train, a), extend(test, b)
+    return component.extend(train, a, columns), component.extend(test, b, columns)
 
 
 def parent_scores(db, paths, parent, control, checksum):
@@ -135,12 +128,11 @@ def parent_scores(db, paths, parent, control, checksum):
 def measure(run_id, config, parts, control, folder, parent):
     val, base, masks = parts["val"], parts["base"], parts["masks"]
     learn, test = matrices(parts, config["features"])
-    variant = "H4" if config["offset"] else history.CONTROL
     print("Fitting", run_id, config["trained_trees"], "trees", flush=True)
     start = perf_counter()
-    model = preconfirm.train_model(learn, dict(config, trees=config["trained_trees"]), variant)
+    model = component.fit(learn, config)
     trained = perf_counter()
-    scores = preconfirm.predict(model, test, config["trees"], variant)
+    scores = component.predict(model, test, config)
     predicted = perf_counter()
     _, values = evaluate(test.keys, val.target, scores)
     row = diagnostics(val, scores, values, base, masks)
@@ -161,6 +153,9 @@ def measure(run_id, config, parts, control, folder, parent):
 
 
 def check_open(paths):
+    for pattern in ("*/confirm.json", "*/confirm.reserved"):
+        if any((paths.outputs / "experiments").glob(pattern)):
+            raise PermissionError("Day-2 exploration is closed")
     for stage in ("confirm", "holdout"):
         path = paths.file(stage, preconfirm.PARENT)
         if path.exists() or path.with_suffix(".reserved").exists():

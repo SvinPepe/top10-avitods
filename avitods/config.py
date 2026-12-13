@@ -61,6 +61,11 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def component_code():
+    return digest({name: sha(ROOT / "experiments" / name)
+                   for name in ("component.py", "formulas.py", "preconfirm.py")})
+
+
 def inputs(paths, *, include_train=True):
     files = ["test.csv.gz", "sample_submission.csv", "pack_submission.py"]
     if include_train:

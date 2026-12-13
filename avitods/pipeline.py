@@ -157,13 +157,31 @@ class MemoryMonitor:
                 return
 
 
+def component_dataset(frame, schema, config, *, training=False):
+    if "trained_trees" in config:
+        from experiments.component import make_dataset
+        return make_dataset(frame, schema, config, training=training)
+    return dataset(frame, schema, training=training)
+
+
+def component_predict(model, data, config):
+    if "trained_trees" in config:
+        from experiments.component import predict
+        return predict(model, data, config)
+    return ADAPTERS[config["library"]].predict(model, data, config["trees"])
+
+
 def fit(train, config):
     monitor = MemoryMonitor() if config["device"] == "gpu" else None
     if monitor:
         monitor.thread.start()
     start = perf_counter()
     try:
-        model = ADAPTERS[config["library"]].train_model(train, config)
+        if "trained_trees" in config:
+            from experiments.component import fit as research_fit
+            model = research_fit(train, config)
+        else:
+            model = ADAPTERS[config["library"]].train_model(train, config)
         elapsed = perf_counter() - start
     finally:
         if monitor:
@@ -389,11 +407,11 @@ def evaluate_solution(spec, train, val, base, masks, repeat):
         name = config["id"]
         schema = fit_feature_schema(train.drop(columns="target"), config)
         schemas[name] = schema
-        model, timings[name] = fit(dataset(train, schema, training=True), config)
+        model, timings[name] = fit(component_dataset(train, schema, config, training=True), config)
         timings[name]["model_sha256"] = model_checksum(model, config["library"])
-        test = dataset(val, schema)
+        test = component_dataset(val, schema, config)
         start = perf_counter()
-        scores = ADAPTERS[config["library"]].predict(model, test, config["trees"])
+        scores = component_predict(model, test, config)
         timings[name]["predict_seconds"] = perf_counter() - start
         predictions.append(test.keys.assign(score=scores))
         del model, test
@@ -447,7 +465,7 @@ def train(run_id, paths=Paths()):
     report.update(models=[], repeat=1, passed=True)
     for config in solution["solution"]["components"]:
         schema = fit_feature_schema(frame.drop(columns="target"), config)
-        model, stats = fit(dataset(frame, schema, training=True), config)
+        model, stats = fit(component_dataset(frame, schema, config, training=True), config)
         library = config["library"]
         model_path = path.parent / (config["id"] + EXTENSIONS[library])
         ADAPTERS[library].save_model(model, model_path)
@@ -476,8 +494,8 @@ def predict(run_id, paths=Paths()):
             raise PermissionError("Changed model or configuration")
         adapter = ADAPTERS[config["library"]]
         model = adapter.load_model(model_path)
-        data = dataset(test, artifact["schema"])
-        scores = adapter.predict(model, data, config["trees"])
+        data = component_dataset(test, artifact["schema"], config)
+        scores = component_predict(model, data, config)
         parts.append(data.keys.assign(score=scores))
         del model, data
     result = combine(parts, spec)

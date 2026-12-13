@@ -29,6 +29,11 @@ def main(argv=None, paths=Paths()):
     auto.add_argument("--patience", type=int, default=2, help="Stop after N fits without progress")
     auto.add_argument("--dry-run", action="store_true", help="Preview only, no model calls or writes")
     commands.add_parser("cycle-show", help="Show the persisted decisions and budget").add_argument("id")
+    commands.add_parser("stability", help="Replay selection on subsets of day 2 without fitting")
+    replay = commands.add_parser("replay-candidate", help="Verify a research model using the standard day-2 evaluator")
+    replay.add_argument("source")
+    replay.add_argument("--run-id", required=True)
+    commands.add_parser("freeze-candidate", help="Freeze a verified candidate, without training or opening day 3").add_argument("--run-id", required=True)
     agent = commands.add_parser("task", help="Render a subagent task as JSON, without launching it")
     agent.add_argument("role", choices=["lead", "researcher"])
     agent.add_argument("--name", required=True)
@@ -63,6 +68,20 @@ def main(argv=None, paths=Paths()):
             return
         if args.action == "cycle":
             result = cycle.run(db, paths, options)
+        elif args.action == "stability":
+            from .stability import audit
+            result = audit(db, paths)
+        elif args.action in ("replay-candidate", "freeze-candidate"):
+            from . import promotion
+            with memory.worker(paths):
+                if args.action == "replay-candidate":
+                    report = promotion.replay(db, paths, args.source, args.run_id)
+                else:
+                    report = promotion.freeze(db, paths, args.run_id)
+            result = {k: report[k] for k in ("stage", "run_id", "passed")}
+            result.update({k: report["official"][k] for k in ("ndcg", "contact_recall", "prediction_sha256")})
+            if "solution_id" in report:
+                result["solution_id"] = report["solution_id"]
         elif args.action == "cycle-show":
             from .cycle import show
             result = show(db, args.id)

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from .config import KEYS, Paths, digest, inputs, read_json
+from .config import KEYS, Paths, component_code, digest, inputs, read_json
 
 SPLITS = {
     "baseline": ((), 2), "benchmark": ((0,), None),
@@ -75,15 +75,30 @@ def _read(path, days, labelled):
 CHAIN = ("select", "confirm", "holdout", "reproduce", "train", "predict", "pack")
 
 
+def same_inputs(recorded, current):
+    if recorded.get("code") != current["code"]:
+        from experiments.compatibility import LEGACY_CODE
+        if current["code"] not in LEGACY_CODE or LEGACY_CODE[current["code"]] != recorded.get("code"):
+            return False
+    return all(recorded.get(k) == v for k, v in current.items() if k != "code")
+
+
 def frozen(paths, run_id, *, inference=False):
     record = read_json(paths.file("select", run_id))
     spec = record["solution"]
     if (record["run_id"] != run_id or record["stage"] != "select" or not record["passed"]
             or digest(spec) != record["solution_id"]):
         raise PermissionError("Changed solution or run")
-    for name, value in inputs(paths, include_train=not inference).items():
-        if spec["inputs"].get(name) != value:
+    current = inputs(paths, include_train=not inference)
+    for name, value in current.items():
+        if name != "code" and spec["inputs"].get(name) != value:
             raise PermissionError(f"Changed input: {name}")
+    if any("trained_trees" in c for c in spec["components"]):
+        current["research_component"] = component_code()
+        if spec["inputs"].get("code") != current["code"]:
+            raise PermissionError("Changed input: code")
+    if not same_inputs(spec["inputs"], current):
+        raise PermissionError("Changed input: code or research component")
     return record
 
 
@@ -98,7 +113,7 @@ def checked_report(paths, stage, solution):
 def authorize(stage, run_id, paths):
     if stage == "select":
         bench = read_json(paths.file("benchmark"))
-        if bench["inputs"] != inputs(paths) or not bench["available"]:
+        if not same_inputs(bench["inputs"], inputs(paths)) or not bench["available"]:
             raise PermissionError("Missing or obsolete resource checks")
         if paths.file(stage, run_id).exists():
             raise PermissionError("Run already frozen")
