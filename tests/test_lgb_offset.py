@@ -6,7 +6,7 @@ import numpy as np
 
 from avitods.config import read_json
 from avitods.pipeline import probe_data
-from experiments import cycle, history, lgb_offset, memory, preconfirm, runner
+from experiments import adaptive, cycle, history, lgb_offset, memory, preconfirm, runner
 from tests.test_preconfirm import SyntheticStudy
 
 
@@ -42,6 +42,9 @@ class OffsetStudy(SyntheticStudy):
             opts = cycle.settings("pair", "test", 2, 2, ideas=["solo", "blend"])
             state = cycle.run(db, self.paths, opts)
             self.assertEqual((state["attempts"], state["calls"]), (2, 0))
+            cards = {c["id"]: c["config"] for c in adaptive.compact(db)["ideas"]}
+            self.assertEqual(cards["solo"]["comparison"], lgb_offset.SOLO)
+            self.assertEqual(cards["blend"]["comparison"], lgb_offset.BLEND)
             folder = self.paths.outputs / "research" / "runs"
             solo, blend = [read_json(folder / name / "report.json")["result"]
                            for name in ("pair-r001", "pair-r002")]

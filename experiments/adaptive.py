@@ -13,7 +13,7 @@ def spec(config):
 
 def changes(config, base):
     original = spec(base)
-    return {k: v for k, v in spec(config).items() if v != original[k]}
+    return {k: v for k, v in spec(config).items() if v != original.get(k)}
 
 
 def compact(db):
