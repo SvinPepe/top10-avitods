@@ -37,9 +37,24 @@ class LexicalTest(unittest.TestCase):
                      raw_train=pd.DataFrame(dict(query=["a b"], title=["a b"]), index=[3]),
                      val=pd.DataFrame(dict(query=["z z"], title=["z z"], target=[3])),
                      corpus=pd.DataFrame(dict(item_id=["1"], title=["a b"])))
-        for name in lexical.NAMES:
+        for name in ("idf__coverage", "bigram__coverage"):
             train, test = runner.matrices(parts, [name])
             self.assertEqual(train.feature_names, ["pctr", name])
             self.assertEqual(train.X.loc[3, name], 1)
             self.assertEqual(list(parts["test"].X), ["pctr"])
             self.assertEqual(np.isnan(test.X.loc[0, name]), name == "idf__coverage")
+
+    def test_neighbor_top_ties_self_exclusion_and_group_boundaries(self):
+        ids = sorted(map(str, range(1, 12)))
+        keys = pd.DataFrame(dict(search_id=["a"]*11 + ["b"]*3 + ["c"],
+                                 item_id=ids + ["1", "2", "3", "1"]))
+        data = make_ranking_dataset(keys, pd.DataFrame(dict(pctr=[.5]*15)))
+        text = data.X.assign(query="", title=["x"] + ["z"]*9 + ["x", "a b", "b c", None, "x"])
+        def scores():
+            return lexical.extend(data, text, [lexical.NEIGHBOR], {"a": 2, "b": 3}).X.iloc[:, -1]
+        out = scores()
+        # The tied 11th item can see the first, but not vice versa.
+        np.testing.assert_allclose(out, [0]+[1]*10+[.5, .5, np.nan, np.nan])
+        text.loc[10, "pctr"] = .500000001
+        self.assertEqual(scores().iloc[0], 1)
+        self.assertEqual(list(data.X), ["pctr"])

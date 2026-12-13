@@ -104,9 +104,11 @@ def matrices(parts, columns):
     names = [c for c in columns if c in lexical.NAMES]
     if not names:
         return train, test
-    if "idf__coverage" in names and "idf" not in parts:
+    if ("idf__coverage" in names or lexical.NEIGHBOR in names) and "idf" not in parts:
         parts["idf"] = lexical.fit_idf(parts["corpus"])
     fields = ["query", "title"]
+    if lexical.NEIGHBOR in names:
+        fields.append("pctr")
     return (lexical.extend(train, parts["raw_train"][fields], names, parts.get("idf")),
             lexical.extend(test, parts["val"][fields], names, parts.get("idf")))
 
