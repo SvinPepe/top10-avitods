@@ -9,12 +9,14 @@ import traceback
 import numpy as np
 import pandas as pd
 
-from avitods.config import DATA, git_state, read_json, save_json, sha
-from avitods.data import authorize, frozen, load_train, make_split
-from avitods.features import dataset, fit_feature_schema
+from avitods.config import DATA, KEYS, git_state, read_json, save_json, sha
+from avitods.data import authorize, frozen, load_train, make_ranking_dataset, make_split
+from avitods.features import build_features, dataset, fit_feature_schema
 from avitods.metrics import breakdown, diagnostics, evaluate, slices
 from avitods.pipeline import base_scores, manifest, model_checksum, score_hash, verify_machine
-from . import component, history, lexical, lgb_offset, memory, preconfirm
+from . import component, esci, history, lexical, lgb_offset, memory, preconfirm
+
+ALLOWED_COMPARISONS = (lgb_offset.SOLO, lgb_offset.BLEND, *esci.MODES)
 
 
 def candidate(parent, changes):
@@ -26,7 +28,7 @@ def candidate(parent, changes):
         raise ValueError("Use the original CatBoost parent for comparisons")
     if "comparison" in changes:
         if (len(changes) != 1 or not parent["offset"] or
-                changes["comparison"] not in (lgb_offset.SOLO, lgb_offset.BLEND)):
+                changes["comparison"] not in ALLOWED_COMPARISONS):
             raise ValueError("Expected an isolated offset comparison")
         return dict(config, comparison=changes["comparison"])
     for key, value in changes.items():
@@ -94,30 +96,60 @@ def prepare(paths, run_id, config, original, control):
     masks.update(digits=digits, no_digits=~digits)
     return dict(learn=learn, test=test, base=base, masks=masks, val=val,
                 corpus=train[["item_id", "title"]],
-                raw_train=train.loc[learn.X.index].drop(columns="target"))
+                raw_train=train.loc[learn.X.index].drop(columns="target"),
+                all_train=train, schema=schema)
+
+
+def _ensure_extras(parts, columns):
+    if component.needs_extra(columns) and "extra" not in parts:
+        parts["extra"] = (preconfirm.extra_features(parts["raw_train"]),
+                          preconfirm.extra_features(parts["val"].drop(columns="target")))
+    names = [c for c in columns if c in lexical.NAMES]
+    if ("idf__coverage" in names or lexical.NEIGHBOR in names) and "idf" not in parts:
+        parts["idf"] = lexical.fit_idf(parts["corpus"])
+    return names
+
+
+def _extend_with_features(data, raw, columns, extra, idf):
+    base = [c for c in columns if c not in lexical.NAMES]
+    data = component.extend(data, extra, base)
+    names = [c for c in columns if c in lexical.NAMES]
+    if not names:
+        return data
+    fields = ["query", "title"]
+    if lexical.NEIGHBOR in names:
+        fields.append("pctr")
+    return lexical.extend(data, raw[fields], names, idf)
 
 
 def matrices(parts, columns):
     train, test = parts["learn"], parts["test"]
     if not columns:
         return train, test
-    if component.needs_extra(columns) and "extra" not in parts:
-        parts["extra"] = (preconfirm.extra_features(parts["raw_train"]),
-                          preconfirm.extra_features(parts["val"].drop(columns="target")))
-
+    _ensure_extras(parts, columns)
     a, b = parts.get("extra", (None, None))
-    base = [c for c in columns if c not in lexical.NAMES]
-    train, test = component.extend(train, a, base), component.extend(test, b, base)
-    names = [c for c in columns if c in lexical.NAMES]
-    if not names:
-        return train, test
-    if ("idf__coverage" in names or lexical.NEIGHBOR in names) and "idf" not in parts:
-        parts["idf"] = lexical.fit_idf(parts["corpus"])
-    fields = ["query", "title"]
-    if lexical.NEIGHBOR in names:
-        fields.append("pctr")
-    return (lexical.extend(train, parts["raw_train"][fields], names, parts.get("idf")),
-            lexical.extend(test, parts["val"][fields], names, parts.get("idf")))
+    idf = parts.get("idf")
+    return (_extend_with_features(train, parts["raw_train"], columns, a, idf),
+            _extend_with_features(test, parts["val"], columns, b, idf))
+
+
+def all_matrices(parts, columns):
+    if "all_learn" not in parts:
+        full = parts["all_train"]
+        raw_all = full.drop(columns="target")
+        parts["all_learn"] = make_ranking_dataset(
+            full[KEYS], build_features(raw_all, parts["schema"]), full.target
+        )
+        parts["raw_all"] = raw_all
+    all_learn, raw_all = parts["all_learn"], parts["raw_all"]
+    if not columns:
+        return all_learn
+    _ensure_extras(parts, columns)
+    if component.needs_extra(columns) and "extra_all" not in parts:
+        parts["extra_all"] = preconfirm.extra_features(raw_all)
+    return _extend_with_features(
+        all_learn, raw_all, columns, parts.get("extra_all"), parts.get("idf")
+    )
 
 
 def parent_scores(db, paths, parent, control, checksum):
@@ -144,47 +176,111 @@ def parent_scores(db, paths, parent, control, checksum):
     return row["id"], values.candidate
 
 
+def _run_comparison(mode, run_id, config, parts, learn, test, expected_hash, all_learn=None):
+    original = dict(config)
+    original.pop("comparison")
+    trees = config["trained_trees"]
+    start = perf_counter()
+    if mode == lgb_offset.SOLO:
+        trees = lgb_offset.TREES
+        model = lgb_offset.fit(learn)
+        trained = perf_counter()
+        scores = lgb_offset.predict(model, test)
+        parts["lgb_cache"] = dict(parent=original, scores=scores, hash=score_hash(scores), run=run_id)
+        meta = dict(lgb_params=lgb_offset.lightgbm.PARAMS, lgb_trees=trees,
+                    fitted_library="lightgbm", fitted_trees=trees, cat_prediction_sha256=expected_hash)
+        return model, scores, meta, [], start, trained
+    if mode == esci.ESCI_SOLO:
+        model, q = esci.fit_multiclass(all_learn, config)
+        trained = perf_counter()
+        scores = esci.predict_expected(model, test, trees, q)
+        parts["esci_cache"] = dict(parent=original, scores=scores, hash=score_hash(scores),
+                                   run=run_id, contact_share=q,
+                                   train_rows=len(all_learn.X), train_searches=len(all_learn.group_sizes))
+        meta = dict(fitted_library="catboost", loss_function="MultiClass", include_zero_groups=True,
+                    train_rows=len(all_learn.X), train_searches=len(all_learn.group_sizes),
+                    contact_share=q, fitted_trees=trees, cat_prediction_sha256=expected_hash)
+        return model, scores, meta, [], start, trained
+    if mode in esci.EXTRA_SEEDS:
+        seed = esci.EXTRA_SEEDS[mode]
+        model = esci.fit_seed(learn, config, seed)
+        trained = perf_counter()
+        scores = component.predict(model, test, config)
+        parts.setdefault("seed_cache", {})[seed] = dict(
+            parent=original, scores=scores, hash=score_hash(scores), run=run_id
+        )
+        meta = dict(fitted_library="catboost", fitted_trees=trees, random_seed=seed,
+                    cat_prediction_sha256=expected_hash)
+        return model, scores, meta, [], start, trained
+    model = component.fit(learn, config)
+    trained = perf_counter()
+    cat_scores = component.predict(model, test, config)
+    if mode == lgb_offset.BLEND:
+        cached = parts.get("lgb_cache")
+        scores, equal = lgb_offset.evaluate_blend(test, cat_scores, expected_hash, cached, original)
+        meta = dict(lgb_params=lgb_offset.lightgbm.PARAMS, lgb_trees=lgb_offset.TREES,
+                    fitted_library="catboost", fitted_trees=trees, cat_prediction_sha256=expected_hash,
+                    lgb_run=cached["run"], lgb_prediction_sha256=cached["hash"],
+                    cat_lgb_weights=lgb_offset.WEIGHTS)
+        return model, scores, meta, [("equal_rank", "equal_rank.csv", "equal_sha256", equal)], start, trained
+    if mode == esci.ESCI_BLEND:
+        cached = parts.get("esci_cache")
+        scores, equal = esci.evaluate_esci_blend(test, cat_scores, expected_hash, cached, original)
+        meta = dict(fitted_library="catboost", fitted_trees=trees, cat_prediction_sha256=expected_hash,
+                    esci_run=cached["run"], esci_prediction_sha256=cached["hash"],
+                    contact_share=cached["contact_share"], cat_esci_weights=esci.WEIGHTS)
+        return model, scores, meta, [("equal_rank", "equal_rank.csv", "equal_sha256", equal)], start, trained
+    if mode == esci.SEED_BLEND:
+        cache = parts.get("seed_cache") or {}
+        scores, two_seed, rank_three = esci.evaluate_seed_blend(
+            test, cat_scores, expected_hash, cache, original
+        )
+        meta = dict(fitted_library="catboost", fitted_trees=trees, cat_prediction_sha256=expected_hash,
+                    seeds=list(esci.SEEDS),
+                    seed_runs={str(s): cache[s]["run"] for s in (43, 44)},
+                    seed_hashes={str(s): cache[s]["hash"] for s in (43, 44)})
+        alts = [("two_seed_score", "two_seed_score.csv", "two_seed_score_sha256", two_seed),
+                ("rank_blend", "rank_blend.csv", "rank_blend_sha256", rank_three)]
+        return model, scores, meta, alts, start, trained
+    raise ValueError(f"Unsupported comparison mode: {mode}")
+
+
 def measure(run_id, config, parts, control, folder, parent, expected_hash=None):
     val, base, masks = parts["val"], parts["base"], parts["masks"]
     learn, test = matrices(parts, config["features"])
     mode = config.get("comparison")
-    solo = mode == lgb_offset.SOLO
-    library = "lightgbm" if solo else "catboost"
-    trees = lgb_offset.TREES if solo else config["trained_trees"]
+    all_learn = None
+    if mode == esci.ESCI_SOLO:
+        all_learn = all_matrices(parts, config["features"])
+        if all_learn.feature_names != test.feature_names:
+            raise ValueError("Mismatched all-search feature schema")
+    library = "lightgbm" if mode == lgb_offset.SOLO else "catboost"
+    trees = lgb_offset.TREES if mode == lgb_offset.SOLO else config["trained_trees"]
     print("Fitting", run_id, library, trees, "trees", flush=True)
-    start = perf_counter()
-    model = lgb_offset.fit(learn) if solo else component.fit(learn, config)
-    trained = perf_counter()
-    scores = lgb_offset.predict(model, test) if solo else component.predict(model, test, config)
-    comparison = {}
     if mode:
-        original = dict(config)
-        original.pop("comparison")
-        comparison.update(lgb_params=lgb_offset.lightgbm.PARAMS, lgb_trees=lgb_offset.TREES,
-                          fitted_library=library, fitted_trees=trees,
-                          cat_prediction_sha256=expected_hash)
-        if solo:
-            parts["lgb_cache"] = dict(parent=original, scores=scores, hash=score_hash(scores),
-                                      run=run_id)
-        else:
-            cached = parts.get("lgb_cache")
-            scores, equal = lgb_offset.evaluate_blend(test, scores, expected_hash, cached, original)
-            comparison.update(lgb_run=cached["run"], lgb_prediction_sha256=cached["hash"],
-                              cat_lgb_weights=lgb_offset.WEIGHTS)
+        model, scores, comparison, alts, start, trained = _run_comparison(
+            mode, run_id, config, parts, learn, test, expected_hash, all_learn
+        )
+    else:
+        start = perf_counter()
+        model = component.fit(learn, config)
+        trained = perf_counter()
+        scores = component.predict(model, test, config)
+        comparison, alts = {}, []
     predicted = perf_counter()
     _, values = evaluate(test.keys, val.target, scores)
     row = diagnostics(val, scores, values, base, masks)
     if mode:
         row["comparison"] = comparison
-    if mode == lgb_offset.BLEND:
-        _, alt = evaluate(test.keys, val.target, equal)
-        diagnostic = diagnostics(val, equal, alt, base, masks)
+    for key, filename, sha_key, alt_scores in alts:
+        _, alt = evaluate(test.keys, val.target, alt_scores)
+        diagnostic = diagnostics(val, alt_scores, alt, base, masks)
         diagnostic.update(vs_parent=history.contrast(alt, parent[1]),
                           slices_vs_parent=breakdown(alt, parent[1], masks),
-                          prediction_sha256=score_hash(equal))
-        comparison["equal_rank"] = diagnostic
-        alt.to_csv(folder / "equal_rank.csv", index_label="search_id", header=["candidate"], mode="x")
-        comparison["equal_sha256"] = sha(folder / "equal_rank.csv")
+                          prediction_sha256=score_hash(alt_scores))
+        comparison[key] = diagnostic
+        alt.to_csv(folder / filename, index_label="search_id", header=["candidate"], mode="x")
+        comparison[sha_key] = sha(folder / filename)
     row["vs_control"] = breakdown(values, control[history.CONTROL], masks)
     if parent:
         run, reference = parent
@@ -253,6 +349,7 @@ def execute(db, paths, record, folder, cache):
         expected_hash = source["result"]["prediction_sha256"]
         if idea["config"]["comparison"] == lgb_offset.BLEND and "lgb_cache" not in cache["parts"]:
             raise ValueError("Run LightGBM first in the same cycle")
+        esci.validate_cache(idea["config"]["comparison"], cache["parts"], source["idea"]["config"])
     row = measure(run_id, idea["config"], cache["parts"], control, folder, parent, expected_hash)
     check_open(paths)
     if (git_state() != record["git"]
