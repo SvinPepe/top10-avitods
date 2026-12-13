@@ -15,7 +15,7 @@ from avitods.data import authorize, frozen, load_train, make_split
 from avitods.features import dataset, fit_feature_schema
 from avitods.metrics import breakdown, diagnostics, evaluate, slices
 from avitods.pipeline import base_scores, manifest, model_checksum, score_hash, verify_machine
-from . import history, memory, preconfirm
+from . import formulas, history, memory, preconfirm
 
 
 def candidate(parent, changes):
@@ -25,11 +25,7 @@ def candidate(parent, changes):
         raise ValueError("Expected a changes object")
     for key, value in changes.items():
         if key == "features":
-            allowed = preconfirm.TEXT + preconfirm.PRICE
-            if (not isinstance(value, list) or any(v not in allowed for v in value)
-                    or len(value) != len(set(value))):
-                raise ValueError("Unknown or duplicate feature")
-            config[key] = [v for v in allowed if v in value]
+            config[key] = formulas.normalize(value)
         elif key == "offset" and type(value) is bool:
             config[key] = value
         elif key == "trees" and type(value) is int and 1 <= value <= 300:
@@ -98,17 +94,17 @@ def matrices(parts, columns):
     train, test = parts["learn"], parts["test"]
     if not columns:
         return train, test
-    if "extra" not in parts:
+    needs_extra = any(field in formulas.EXTRA for name in columns for field in name.split("__"))
+    if needs_extra and "extra" not in parts:
         parts["extra"] = (preconfirm.extra_features(parts.pop("raw_train")),
                           preconfirm.extra_features(parts["val"].drop(columns="target")))
 
     def extend(data, extra):
-        if not data.X.index.equals(extra.index):
-            raise ValueError("Misaligned extra features")
-        x = pd.concat([data.X, extra[columns]], axis=1)
+        additions = formulas.build(data.X, data.keys.search_id, extra, columns)
+        x = pd.concat([data.X, additions], axis=1)
         return replace(data, X=x, feature_names=list(x))
 
-    a, b = parts["extra"]
+    a, b = parts.get("extra", (None, None))
     return extend(train, a), extend(test, b)
 
 

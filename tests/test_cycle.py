@@ -137,8 +137,10 @@ class CycleTest(SyntheticStudy):
             self.assertEqual((stage, context["slots"]), ("batch", 2))
             self.assertNotIn(str(self.root), json.dumps(context))
             self.assertIn("H2", next(i for i in context["ideas"] if i["id"] == "H3")["vs"])
-            variants = [dict(proposal(n), parent="H3") for n in (3, 4)]
-            return dict(reason="isolate trees", reuse=[], proposals=variants)
+            self.assertIn("pctr", context["formula_inputs"])
+            variants = [dict(proposal(n), parent="H3") for n in (3, None)]
+            variants[1]["changes"]["features"] = [*context["allowed_features"], "mul__pctr__robust_price"]
+            return dict(reason="trees and interaction", reuse=[], proposals=variants)
 
         frozen = self.paths.file("select", preconfirm.PARENT)
         before = sha(frozen)
@@ -159,6 +161,7 @@ class CycleTest(SyntheticStudy):
         self.assertEqual(cold["metrics"], second["result"]["metrics"])
         runs = self.paths.outputs / "research" / "runs"
         warm = read_json(runs / second["run"] / "report.json")["result"]
+        self.assertIn("mul__pctr__robust_price", warm["features"])
         replay = read_json(runs / "cold" / "report.json")["result"]
         for key in ("prediction_sha256", "per_search_sha256", "vs_parent", "vs_control"):
             self.assertEqual(warm[key], replay[key])

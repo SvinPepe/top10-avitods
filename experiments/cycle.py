@@ -4,7 +4,7 @@ import json
 import re
 
 from avitods.config import DATA, git_state, read_json
-from . import adaptive, agents, history, memory, preconfirm, runner
+from . import adaptive, agents, formulas, history, memory, preconfirm, runner
 from .roles import PROFILES
 
 
@@ -75,7 +75,7 @@ def context(db, state):
         ideas.append(idea)
     return dict(focus=state["focus"], researchers=state["researchers"], queue=queue, ideas=ideas,
                 remaining=state["budget"] - state["attempts"],
-                allowed_features=preconfirm.TEXT + preconfirm.PRICE,
+                allowed_features=preconfirm.TEXT + preconfirm.PRICE, formula_inputs=formulas.BASE,
                 studies=[dict(s) for s in db.execute("SELECT * FROM studies")])
 
 
@@ -98,7 +98,11 @@ def register(db, paths, name, answer, papers, measured=None, role="researcher"):
                     or any(not isinstance(s, str) or s not in measured for s in answer["sources"])):
                 raise ValueError("Use measured parents and sources from the brief")
             parent = memory.get_idea(db, answer["parent"])["config"]
-            if len(adaptive.changes(runner.candidate(parent, changes), parent)) != 1:
+            config = runner.candidate(parent, changes)
+            diff = set(config["features"]) ^ set(parent["features"])
+            if len(diff) > 1 and any("__" in x for x in diff):
+                raise ValueError("Isolate one derived feature per experiment")
+            if len(adaptive.changes(config, parent)) != 1:
                 raise ValueError("Change exactly one setting per adaptive proposal")
         runner.propose(db, paths, dict(proposal, references=papers))
     except ValueError as exc:

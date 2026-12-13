@@ -2,7 +2,7 @@
 from collections import Counter
 import json
 
-from . import history, preconfirm
+from . import formulas, history, preconfirm
 
 
 def spec(config):
@@ -89,7 +89,8 @@ def compact(db):
                 baseline=({**spec(ideas[history.CONTROL]["config"]), "ndcg": round(base["ndcg"], 6),
                            "searches": base["searches"], "pctr": round(base["pctr"], 6)} if base else None),
                 leads=leads, queue=queue, pending=len(pending), needs_review=attention[-3:],
-                unreviewed=len(attention), ideas=cards, allowed_features=preconfirm.TEXT + preconfirm.PRICE)
+                unreviewed=len(attention), ideas=cards, formula_inputs=formulas.BASE,
+                allowed_features=preconfirm.TEXT + preconfirm.PRICE)
 
 
 def review(result):
