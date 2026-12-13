@@ -38,9 +38,11 @@ def evaluate(keys, target, scores):
 def slices(frame, searches):
     groups = frame.groupby("search_id")
     size = groups.size().loc[searches]
-    history = groups.user_history_present.first().loc[searches]
-    if groups.user_history_present.nunique(dropna=False).gt(1).any():
+    if groups.user_history_present.nunique(dropna=True).gt(1).any():
         raise ValueError("Inconsistent history flag within a search")
+    # Treat partially missing history within a search as unknown rather than failing evaluation.
+    mixed = groups.user_history_present.nunique(dropna=False).gt(1).loc[searches]
+    history = groups.user_history_present.first().loc[searches].mask(mixed)
     return {"contact": groups.target.max().loc[searches].eq(3),
             "1-10": size.le(10), "11-35": size.between(11, 35),
             "36-50": size.between(36, 50), "51+": size.gt(50),
