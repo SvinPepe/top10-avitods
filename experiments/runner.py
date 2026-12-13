@@ -14,7 +14,7 @@ from avitods.data import authorize, frozen, load_train, make_split
 from avitods.features import dataset, fit_feature_schema
 from avitods.metrics import breakdown, diagnostics, evaluate, slices
 from avitods.pipeline import base_scores, manifest, model_checksum, score_hash, verify_machine
-from . import component, formulas, history, memory, preconfirm
+from . import component, history, lexical, memory, preconfirm
 
 
 def candidate(parent, changes):
@@ -24,7 +24,7 @@ def candidate(parent, changes):
         raise ValueError("Expected a changes object")
     for key, value in changes.items():
         if key == "features":
-            config[key] = formulas.normalize(value)
+            config[key] = lexical.normalize(value)
         elif key == "offset" and type(value) is bool:
             config[key] = value
         elif key == "trees" and type(value) is int and 1 <= value <= 300:
@@ -86,6 +86,7 @@ def prepare(paths, run_id, config, original, control):
     digits = val["query"].str.contains(r"\d", na=False).groupby(val.search_id).any().loc[base.index]
     masks.update(digits=digits, no_digits=~digits)
     return dict(learn=learn, test=test, base=base, masks=masks, val=val,
+                corpus=train[["item_id", "title"]],
                 raw_train=train.loc[learn.X.index].drop(columns="target"))
 
 
@@ -94,11 +95,20 @@ def matrices(parts, columns):
     if not columns:
         return train, test
     if component.needs_extra(columns) and "extra" not in parts:
-        parts["extra"] = (preconfirm.extra_features(parts.pop("raw_train")),
+        parts["extra"] = (preconfirm.extra_features(parts["raw_train"]),
                           preconfirm.extra_features(parts["val"].drop(columns="target")))
 
     a, b = parts.get("extra", (None, None))
-    return component.extend(train, a, columns), component.extend(test, b, columns)
+    base = [c for c in columns if c not in lexical.NAMES]
+    train, test = component.extend(train, a, base), component.extend(test, b, base)
+    names = [c for c in columns if c in lexical.NAMES]
+    if not names:
+        return train, test
+    if "idf__coverage" in names and "idf" not in parts:
+        parts["idf"] = lexical.fit_idf(parts["corpus"])
+    fields = ["query", "title"]
+    return (lexical.extend(train, parts["raw_train"][fields], names, parts.get("idf")),
+            lexical.extend(test, parts["val"][fields], names, parts.get("idf")))
 
 
 def parent_scores(db, paths, parent, control, checksum):
