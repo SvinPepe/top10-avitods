@@ -94,6 +94,17 @@ uv run --locked python reproduce_submission.py --validate
 uv run --locked python -m unittest discover -s tests -v
 ```
 
+### Дополнительные сравнения для Stepik
+
+После фиксации исходного решения день 4 использован для отдельного сравнения альтернатив. Для них он служит выборкой отбора. Обе команды ниже используют исходный конфиг как контроль. Первая оценивает модели на дне 4 после обучения на днях 0–2, вторая обучает выбранные варианты на днях 0–4 и упаковывает ответы для Stepik.
+
+```powershell
+uv run --locked python -m experiments.stepik compare cat43 cat_lgb_3_1 --output-dir outputs/stepik
+uv run --locked python -m experiments.stepik prepare cat43 cat_lgb_3_1 --output-dir outputs/stepik
+```
+
+Для смеси можно добавить `--baseline-csv` и передать исходный `submission.csv`. Скрипт сверит SHA-256 и порядок ключей перед повторным использованием скоров.
+
 ---
 
 ## Структура репозитория
