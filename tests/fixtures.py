@@ -1,6 +1,7 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -34,6 +35,9 @@ class TemporaryData(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.paths = Paths(self.root, self.root / "out")
+        packer = Path(__file__).with_name("synthetic_packer.py")
+        for module in ("config", "pipeline", "submission"):
+            self.enterContext(patch(f"avitods.{module}.PACKER", packer))
         self.train = fixture(range(5))
         self.test = fixture(range(8, 13)).drop(columns="target")
         self.train.to_csv(self.root / "train.csv.gz", index=False)
