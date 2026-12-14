@@ -1,0 +1,50 @@
+{
+  "run_id": "formula-leader-04",
+  "idea_id": "formula01-r003-q1",
+  "solution_id": "93e85c1d877be290c79cdf51113e177568ad367f7b7ddd83be64ef211b46f692",
+  "seed": 42,
+  "component": {
+    "id": "E11",
+    "kind": "cat_cpu",
+    "library": "catboost",
+    "device": "cpu",
+    "predict_device": "cpu",
+    "blocks": "ABC",
+    "offset": true,
+    "trees": 160,
+    "trained_trees": 160,
+    "features": [
+      "trigram_cover",
+      "trigram_dice",
+      "number_cover",
+      "conflict",
+      "distance_rank",
+      "distance_gap",
+      "robust_price",
+      "mul__log_age__pctr_z"
+    ],
+    "params": {
+      "allow_writing_files": false,
+      "boosting_type": "Plain",
+      "border_count": 128,
+      "depth": 6,
+      "l2_leaf_reg": 5,
+      "learning_rate": 0.05,
+      "loss_function": "YetiRank:mode=NDCG;top=10;dcg_type=Base;dcg_denominator=LogPosition",
+      "random_seed": 42,
+      "task_type": "CPU",
+      "thread_count": 4,
+      "use_best_model": false,
+      "verbose": false
+    }
+  },
+  "reference": {
+    "select_ndcg": 0.3040281260631766,
+    "confirm_ndcg": 0.2915506904645433,
+    "holdout_ndcg": 0.29506847707559625,
+    "submission_sha256": "582cdf66aa18667c1742797c1b4dee39a29c2a5e8aeba1c1a65dbdc65afc07a0",
+    "fingerprint": "e67d5baccf816b64fcfcd41adbb07da8ddbd851b570cc7ddff737dcf96ea066c",
+    "positions": 287393,
+    "top10_sha256": "e865a62865c109ec58acf8c8582895a0786f1c78791c08aca552ab50424efa3a"
+  }
+}
