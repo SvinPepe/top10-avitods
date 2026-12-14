@@ -1,0 +1,23 @@
+{
+  "run_id": "slate-01",
+  "mode": "independent",
+  "seeds": [42, 43, 44],
+  "penalty": 0.03,
+  "linear_weight": 0.5,
+  "params": {
+    "allow_writing_files": false,
+    "boosting_type": "Plain",
+    "border_count": 128,
+    "depth": 5,
+    "iterations": 140,
+    "l2_leaf_reg": 3,
+    "learning_rate": 0.1,
+    "loss_function": "QuerySoftMax",
+    "leaf_estimation_method": "Newton",
+    "leaf_estimation_iterations": 1,
+    "task_type": "CPU",
+    "thread_count": 4,
+    "use_best_model": false,
+    "verbose": false
+  }
+}
