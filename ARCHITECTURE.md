@@ -1,4 +1,6 @@
-# Архитектура Avito DS Bootcamp v4
+# Архитектура Avito DS Bootcamp v4 · первая серия
+
+> Здесь описана предыдущая модель formula-leader-04. [Метод и проверка финальной версии slate-02](reports/slate-02/README.md).
 
 [Протокол проверки](VALIDATION.md) · [ТЗ](task.md) · [Исследования дня 2](experiments/RESEARCH.md) · [README](README.md)
 
