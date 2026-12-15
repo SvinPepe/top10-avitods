@@ -1,0 +1,68 @@
+{
+  "baseline_config_sha256": "3564a3a07d76c8b1a2544af13c833558fea530807e99df1df67e69478e26e993",
+  "component_sha256": "12899ecc817645bacbd540fd149448e4be4a5a1934d7d370919d9c5af1aca21f",
+  "config": {
+    "linear_weight": 0.8,
+    "mode": "sequential",
+    "params": {
+      "allow_writing_files": false,
+      "boosting_type": "Plain",
+      "border_count": 128,
+      "depth": 6,
+      "iterations": 95,
+      "l2_leaf_reg": 6,
+      "leaf_estimation_iterations": 1,
+      "leaf_estimation_method": "Newton",
+      "learning_rate": 0.08,
+      "loss_function": "QuerySoftMax",
+      "task_type": "CPU",
+      "thread_count": 4,
+      "use_best_model": false,
+      "verbose": false
+    },
+    "peers": true,
+    "penalty": 0.03,
+    "run_id": "slate-03",
+    "seeds": [
+      42,
+      43,
+      44,
+      45,
+      46,
+      47
+    ]
+  },
+  "config_sha256": "a767ad0f928608778ce6587e224cd8d71f110bc40611a88620cdb36c3e4b4d5f",
+  "environment": {
+    "libraries": {
+      "catboost": "1.2.10",
+      "numpy": "2.5.5",
+      "pandas": "3.1.2",
+      "scipy": "1.18.1"
+    },
+    "platform": "Windows-10-10.0.19045-SP0",
+    "python": "3.14.5"
+  },
+  "feature_config_sha256": "2c9f117fcdfe707bafb863159cfe46fcb269d483fad0ae028dbfb75e40090b20",
+  "git": {
+    "commit": "2faa5932592c557ab59feaf11cebcc5d0fbf1389",
+    "status": ""
+  },
+  "inputs": {
+    "code": "65975b446ed6e3d5d9678d4b5908a02836e9b68c02938d7caa6caff91dca4ef4",
+    "lock": "8be152137d44644c517c673e07c6876153a269c3eaa0b8551a4bad1c4012a329",
+    "pack_submission.py": "ef7430f95e26cf49bfa2b3e3346b410b113682aaa3e2cd35d7c0bc249db5b927",
+    "sample_submission.csv": "37291996208cacd7c8b7f8f09b74b565c734730b31c10931d0a616ca73adda38",
+    "test.csv.gz": "77a09b9b08742985b896bce4761c7845cccf97dcf5a61f43bca470c36cefde48",
+    "train.csv.gz": "fa744dbefb700509a3905f1f2f768541f71368846681ffa4083a590fe2b467d8"
+  },
+  "sources": {
+    "__init__.py": "93e8eb44ca5963e595e3435e43c9b37a2fa06f855c2e273a5d3a4cafff3d535a",
+    "__main__.py": "c9ec132ddba0175b750717396ba5f75438505360c98530b0d9bce23032ee653d",
+    "context.py": "cbc195bb736d52dcfeb7c54a91abd8342f4557507d260b7632046ca5f1e6a3a9",
+    "linear.py": "2dd114460f1c7cf38bfbb2ea8c2a5eb444c3101d50d46c2c5eb35e6c71e82f7a",
+    "model.py": "16891de0b50acb04701f204bfc7877a1ca85b1dbc7d5a47e682d4bd6f6787999",
+    "peers.py": "27d6b9a08a3e276195a9980cbee59a571a940df617fbb8aef9e2e96c0ded4fb6",
+    "run.py": "bf9ad5d6d38c509694a7b4ca2e0ef991574659cda30d450cac819c5224212f64"
+  }
+}
