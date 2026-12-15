@@ -1,0 +1,16 @@
+{
+  "packed": {
+    "fingerprint": "e67d5baccf816b64fcfcd41adbb07da8ddbd851b570cc7ddff737dcf96ea066c",
+    "positions": 287393,
+    "top10_sha256": "a3084892d7ae9a610a9015089528d1c00ce72c5fe904fe50c55548ad94e3c993"
+  },
+  "rows": 979632,
+  "submission_sha256": "b9bb1cba7676e40e414c48b2ff13bfaca6013ae819633d7d4e95d529923b0fd5",
+  "train_days": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ]
+}
