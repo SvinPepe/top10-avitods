@@ -21,6 +21,7 @@ from avitods.pipeline import score_hash
 from avitods.submission import pack_and_verify, write_csv
 from experiments import component
 from .model import Ranker
+from .peers import PeerRanker
 
 
 CONTROL = ROOT / "configs" / "formula-leader-04.json"
@@ -37,7 +38,8 @@ def manifest(spec, data_dir):
         "config": spec, "config_sha256": digest(spec),
         "git": state, "command": sys.orig_argv,
         "inputs": inputs(SimpleNamespace(data=data_dir)),
-        "baseline_config_sha256": sha(CONTROL), "component_sha256": component_code(),
+        "baseline_config_sha256": sha(CONFIG if spec.get("peers") else CONTROL),
+        "feature_config_sha256": sha(CONTROL), "component_sha256": component_code(),
         "sources": {p.name: sha(p) for p in sorted(Path(__file__).parent.glob("*.py"))},
         "environment": {"platform": platform.platform(), "python": platform.python_version(),
                         "libraries": {m.__name__: m.__version__
@@ -62,6 +64,9 @@ def train_models(train, spec, *, compare):
     raw = train.drop(columns="target")
     schema = fit_feature_schema(raw, config)
     learn = component.make_dataset(train, schema, config, training=True)
+    if spec.get("peers"):
+        reference = read_json(CONFIG) if compare else None
+        return schema, None, PeerRanker.fit(raw, learn, spec, reference)
     baseline = component.fit(learn, config) if compare else None
     ranker = Ranker.fit(raw.loc[learn.X.index], learn, spec)
     return schema, baseline, ranker
@@ -103,9 +108,18 @@ def evaluate_stage(data_dir, output, stage, spec):
         summary["prediction_sha256"] = score_hash(score)
         report["metrics"][name] = summary
         values[name] = per_query
-    baseline = values["formula-leader-04"]
+    control_name = "slate-02" if spec.get("peers") else "formula-leader-04"
+    report["control"] = control_name
+    baseline = values[control_name]
     if data_dir == DATA:
-        expected = read_json(CONTROL)["reference"][f"{stage}_ndcg"]
+        if spec.get("peers"):
+            frozen = read_json(ROOT / "reports" / "slate-02" / f"{stage}.json")
+            ref = frozen["metrics"]["ensemble"]
+            if report["metrics"][control_name]["prediction_sha256"] != ref["prediction_sha256"]:
+                raise RuntimeError("slate-02 prediction hash differs from reference")
+            expected = ref["ndcg"]
+        else:
+            expected = read_json(CONTROL)["reference"][f"{stage}_ndcg"]
         if len(values) != EXPECTED[day] or abs(baseline.mean() - expected) > 1e-12:
             raise RuntimeError("Failed to reproduce the original control")
     for name, metrics in report["metrics"].items():
@@ -119,7 +133,7 @@ def evaluate_stage(data_dir, output, stage, spec):
 
 def aggregate(results):
     values = pd.concat([v for v, _ in results], verify_integrity=True)
-    control = values["formula-leader-04"]
+    control = values[results[0][1]["control"]]
     return {"days": [r["validation_day"] for _, r in results],
             "searches": len(values), "ndcg": values.mean().to_dict(),
             "vs_control": paired(values.ensemble, control)}

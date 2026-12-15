@@ -1,0 +1,31 @@
+{
+  "run_id": "slate-03",
+  "mode": "sequential",
+  "peers": true,
+  "seeds": [
+    42,
+    43,
+    44,
+    45,
+    46,
+    47
+  ],
+  "penalty": 0.03,
+  "linear_weight": 0.8,
+  "params": {
+    "allow_writing_files": false,
+    "boosting_type": "Plain",
+    "border_count": 128,
+    "depth": 6,
+    "iterations": 95,
+    "l2_leaf_reg": 6,
+    "learning_rate": 0.08,
+    "loss_function": "QuerySoftMax",
+    "leaf_estimation_method": "Newton",
+    "leaf_estimation_iterations": 1,
+    "task_type": "CPU",
+    "thread_count": 4,
+    "use_best_model": false,
+    "verbose": false
+  }
+}

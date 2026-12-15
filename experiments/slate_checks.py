@@ -75,7 +75,7 @@ def combine(paths, train_path):
 def summary(frame, groups):
     if not np.array_equal(frame.day, groups.day.astype(int)):
         raise ValueError("Unexpected split")
-    ref = frame["formula-leader-04"]
+    ref = frame["slate-02"] if "slate-02" in frame else frame["formula-leader-04"]
     diff = frame.ensemble - ref
     results = {
         "searches": len(frame), "ndcg": frame.drop(columns="day").mean().to_dict(),

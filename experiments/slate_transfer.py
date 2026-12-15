@@ -44,7 +44,8 @@ def run(paths):
             k: float(v.mean()) for k, v in masks(frame, first).items()}}
     for name, mask in masks(train.loc[scores.index], first).items():
         data = scores[mask]
-        report[name] = {"n": len(data), **paired(data.ensemble, data["formula-leader-04"])}
+        control = "slate-02" if "slate-02" in data else "formula-leader-04"
+        report[name] = {"n": len(data), **paired(data.ensemble, data[control])}
     return report
 
 

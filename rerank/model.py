@@ -49,10 +49,17 @@ class Ranker:
     def fit(cls, raw, data: RankingDataset, spec):
         if data.y is None:
             raise ValueError("No training labels")
+        x = tree_features(data)
+        return cls.fit_design(data, spec, x, linear_features(raw, data, x))
+
+    @classmethod
+    def fit_design(cls, data, spec, x, linear_x):
+        """Share the estimator across feature sets, keeping the same objective."""
+        if (data.y is None or not data.keys.index.equals(x.index)
+                or not x.index.equals(linear_x.index) or "target" in x or "target" in linear_x):
+            raise ValueError("Invalid training design")
         gain = normalized_gain(data.y, data.group_sizes)
         offset = initial_score(data)
-        x = tree_features(data)
-        linear_x = linear_features(raw, data, x)
         logit = linear.ConditionalLogit.fit(linear_x, data.group_sizes, gain, offset,
                                             spec["penalty"])
         # In sequential mode this is the initial approximation of the SAME
@@ -74,11 +81,16 @@ class Ranker:
         if data.y is not None:
             raise ValueError("Prediction data must be unlabelled")
         x = tree_features(data)
+        return self.predict_design(data, x, linear_features(raw, data, x))
+
+    def predict_design(self, data, x, design):
+        if (data.y is not None or not data.keys.index.equals(x.index)
+                or not x.index.equals(design.index) or "target" in x or "target" in design):
+            raise ValueError("Invalid inference design")
         offset = initial_score(data)
         pool = Pool(x, thread_count=4)
         corrections = [model.predict(pool, thread_count=4) for model in self.trees]
         tree = np.mean(corrections, axis=0)
-        design = linear_features(raw, data, x)
         linear_score = self.linear_model.predict(design)
         start = offset + self.linear_weight * linear_score
         result = {"conditional_logit": offset + linear_score}
